@@ -1,6 +1,11 @@
-# Bot matches (player route)
+# Players
 
-Running a built player from a worktree. Part of [Worktree Broker for Unity](../README.md).
+Part of [Worktree Broker for Unity](../README.md).
+
+There are two ways to run a built player from a worktree. Bot matches use the player route. Driving a development
+build uses Unity Pipeline's runtime server, and works on the editor and source routes.
+
+## Bot matches (player route)
 
 `bot_start` launches the prepared player configured in `routes.json`, using `project.json` `player.executable` with its
 configured arguments, for an automated match. It first checks for at
@@ -12,4 +17,100 @@ Runs and logs are under `.runs/<route>/`. To keep a match running after the chat
 
 The patch receiver is a prototype (`live-reload/`): one fixed entry point and one patch per run. `PreparePlayer.cs`
 takes the hook and the bridge's source from `project.json`; `live-reload/README.md` shows the shape of a bridge.
-Unity's Pipeline player reload could replace it in future.
+The Pipeline tools below are the newer, general way to drive a running build. Pipeline's own method reload can also push
+`[MethodReload]` edits into a development player.
+
+## Driving a development player (Unity Pipeline)
+
+Five tools start, command, list, read and stop a player through Unity Pipeline's runtime server:
+`player_start`, `player_command`, `player_list`, `player_log` and `player_stop`. They are on the main editor route and
+on every source route. Building the player is done with `build_player` ([Player builds](builds.md)).
+
+### Requirements
+
+- `com.unity.pipeline` 1.0.0 in the project (0.10 also worked).
+- A **development** build made with Project Settings > Pipeline > Runtime **Enable in Development & Profiled Builds**
+  turned on. A release build carries no server, and `player_start` says so if the server doesn't appear.
+
+### Example sequence
+
+1. `build_player` with `output` set to the player's `.exe` path and `development: true`. Wait for `done`, then use the
+   `output` path.
+2. `player_start` with `executable` set to that path and `preset: "dev-solo"` (a preset from `project.json`, see below).
+   It returns a `run_id`.
+3. `player_command` with `command: "runtime status"` and the `run_id`, to check the player is up.
+4. `player_command` with one of the project's own commands, for example `command: "<group> <name>"` with its
+   `parameters`. `command: "pipeline commands"` lists every command the player has.
+5. `player_stop` with the `run_id`. It sends `runtime quit`.
+
+### Commands
+
+`player_command` takes `command` as `"group name"`, `parameters` (an object, by parameter name), an optional `run_id`
+(default: the newest running player) and an optional `timeout` in seconds, from 1 to 120 (default 60). The reply is
+Pipeline's, with the `run_id` and `command` added.
+
+Pipeline's own commands:
+
+- `runtime status`
+- `runtime simulate_pointer` with `x` and `y` (counted from the bottom-left)
+- `runtime simulate_key`
+- `console get`
+- `script eval` (runs C# inside the player)
+- `runtime quit`
+- `pipeline commands` (lists every command, the project's included)
+
+The project's own commands are static methods tagged `[CliGroupCommand(group, description)]` from
+`Unity.Pipeline.Attributes`. Pipeline finds them by reflection in the player. Put them in an assembly whose
+`defineConstraints` carry both `UNITY_EDITOR || ENABLE_PROFILER` and `UNITY_EDITOR || ENABLE_RUNTIME_PIPELINE_DEV`, so
+release builds leave them out. The broker only carries the commands. What they do is the project's business.
+
+### Runs, ports and start-up
+
+- `player_start` refuses to launch unless at least 2 GiB of RAM is free.
+- The player writes `.unity-pipeline-runtime-port` beside its executable: `{pid, port, evalToken, ...}`. Two copies
+  started from one folder overwrite that file, so the broker starts one copy per folder at a time. It waits, up to 90 s,
+  until the file names the process it started, then keeps the port and token in the run record.
+- Several players can run at once, each on its own port from the automatic range 7900-7949.
+- A run record is `.runs/players/<run_id>/run.json`. It is local only (gitignored). The token is never returned by any
+  tool. The player's log is `player.log` in the same folder.
+- If no Pipeline server appears within 90 s, the player keeps running and the run record says `pipeline: false`, with a
+  note on how to fix it.
+- The player starts outside the broker's Windows job object. It tries a breakaway start first, then WMI's
+  `Win32_Process.Create`, and only then a plain start. The run record's `outlives_broker` says which one worked. A player
+  that outlives the broker keeps running after the chat or the broker that started it closes.
+- No editor lock or lease is used. A player is its own process and keeps ticking while unfocused.
+
+`player_list` lists the running players (add `include_stopped` for all). `player_log` returns the last lines of a
+run's log (default 40, at most 400).
+
+### Presets
+
+A preset is a named launch in `project.json`, under `player.presets`:
+
+```json
+"presets": {
+  "dev-solo": {
+    "description": "a development build you drive with player_command",
+    "arguments": ["-screen-fullscreen", "0", "-screen-width", "960", "-screen-height", "540", "-port", "{free_port}"],
+    "env": {}
+  }
+}
+```
+
+- `arguments` come first on the command line, then the `arguments` given to `player_start`.
+- Values in `arguments` and `env` can use two slots: `{free_port}` (a free local TCP port) and `{run}` (the run's folder).
+- The broker always adds `-logFile <run>/player.log`.
+- An unknown preset is refused, and the error lists the names that exist.
+
+The existing `player` keys (`executable`, `arguments`, `host_arguments`, `ready_marker`, `bridge_*`) still serve
+`bot_start`, and nothing about them changed.
+
+### Stopping
+
+`player_stop` sends `runtime quit`, waits 10 s for the process to exit, and ends it if it is still running. The result's
+`how` says whether it quit through Pipeline or was terminated.
+
+### Security
+
+A development build with the Pipeline toggle on runs a localhost server that executes code (`script eval`). Never give
+such a build to other people. Keep the toggle off for shipped and multiplayer builds.

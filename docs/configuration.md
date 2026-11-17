@@ -7,7 +7,7 @@ Setup details, `routes.json`, `project.json` and the editor package's exchange f
 Requirements: Windows only (the broker uses msvcrt file locks, Win32 window APIs and pywin32 performance counters),
 Python 3.12 or later (3.13 tested) with `requirements.txt` (`mcp`, `psutil`, `websockets`, `pywin32`), git, uv (for
 `uvx`), Unity 6, the `com.coplaydev.unity-mcp` package, the broker's Unity package, and optionally `com.unity.pipeline`
-for C# view reload.
+(1.0.0; 0.10 also worked) for C# view reload and the player tools.
 
 The Unity project must be at the root of the git repository (an `Assets` folder at the top). A project in a subfolder
 isn't supported yet, and the broker says so.
@@ -54,7 +54,7 @@ for example `<repo>/tools/WorktreeBroker`), and its editor is the one every chat
 | `lease_idle_minutes` | editor lease | Minutes without an editor call (and none running) after which a lease lapses. Default 5. |
 | `integrate.extra_paths` | `integrate` | Folders beyond `Assets`, `Packages` and `ProjectSettings` that an integrate tree needs, for example a compile-check script and test projects. |
 | `verify.checks` | `verify` | Named checks, each a list of `steps` (`command`, optional `env`, `requires`, `filter_args`), an optional `parser` (`unity-compile-check`, `dotnet-test` or `lines`), `runs_first` (checks reported before it) and `"slot": false` for fast checks that skip the machine-wide queue. `verify.default` names the default check. |
-| `player` | `bot_start`, `register_player.py`, `live-reload/` | The standalone player: `executable`, launch `arguments` and `host_arguments` (`{port}` from the route), the log line that means it's ready (`ready_marker`), and for the standalone patch prototype `bridge_source`, `references`, `hook` and `bridge_assembly`. |
+| `player` | `bot_start`, `register_player.py`, `live-reload/`, `player_start` (`presets`) | The standalone player: `executable`, launch `arguments` and `host_arguments` (`{port}` from the route), the log line that means it's ready (`ready_marker`), and for the standalone patch prototype `bridge_source`, `references`, `hook` and `bridge_assembly`. `presets` is a map of named launches (`{"<name>": {"description", "arguments", "env"}}`) for `player_start`, with the `{free_port}` and `{run}` slots; see [Driving a development player](players.md#driving-a-development-player-unity-pipeline). |
 | `process_names.players` | dashboard performance page | Executable names counted as players of this project. |
 
 Templates fill `{name}` slots by plain text replacement, so C# braces in snippets need no escaping. Command slots:
@@ -69,15 +69,21 @@ Templates fill `{name}` slots by plain text replacement, so C# braces in snippet
 - `LiveReload` (runtime): reruns `[MethodReload]` rebuild methods on views that called `LiveReload.Track(this)`.
 - `BrokerCapture`: renders the capture and writes the layout facts.
 - `EditorIdleGuard`: stops Play mode left unused.
+- `BuildQueue`: builds the player requests queued by `build_player`, one at a time while the editor is idle. Its hook is
+  the project's one `[BuildHandler]` method, see [Player builds](builds.md).
 - `BrokerFiles`: the exchange folder, `<project>/Library/WorktreeBroker/`.
 
-The editor and the broker exchange three files in `<project>/Library/WorktreeBroker/`:
+The editor and the broker exchange these files in `<project>/Library/WorktreeBroker/`:
 
 - `compile-status.json` (written by the editor) after every compile:
   `{"time": <unix seconds>, "ok": bool, "errors": [{"file", "line", "message", "assembly"}]}`, with `file`
   relative to the project root.
 - `editor-guard.jsonl` (written by the editor): the idle Play mode guard's actions, for the dashboard.
 - `editor-last-activity` (written by the broker): the guard reads it.
+- `builds/<id>.request.json` (written by the broker, through a `.tmp` file renamed into place): a queued player build.
+- `builds/<id>.building.json` (renamed by the editor): the build that is running now.
+- `builds/<id>.result.json` (written by the editor): the build's result, read by `build_status`. See
+  [Player builds](builds.md#the-exchange-files).
 
 `.runs/activity.jsonl` and the other broker-only files stay in the broker's own `.runs/` folder. `ui_live_reload` needs
 `com.unity.pipeline` and `[MethodReload]`-tagged rebuild methods. The `editor` section of `project.json` is optional;

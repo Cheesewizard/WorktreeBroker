@@ -9,7 +9,7 @@ The broker keeps both small:
 
 | What | Cost |
 | --- | --- |
-| Tool definitions per chat | about 5,900 tokens (29 tools) with the default `unity_mcp.tools: "lean"`; about 28,300 (66 tools) with `"all"` |
+| Tool definitions per chat | about 5,900 tokens (29 tools, measured before the nine build and player tools of 2026-11-17 were added) with the default `unity_mcp.tools: "lean"`; about 28,300 (66 tools) with `"all"` |
 | `broker_status` | about 320 tokens: active chats of the last 6 hours, the lease and the build |
 | `sync_list` | id, label, worktree, age, first paths and file count per snapshot; `sync_preview` reads the full manifest |
 | Results | one compact JSON text, not pretty-printed and not sent twice |
@@ -53,8 +53,11 @@ and its approval settings, and clients use them for approvals rather than puttin
 
 | File | Purpose |
 | --- | --- |
-| `broker.py` | MCP server: routes, editor proxy and lock, shared tools, player tools. |
+| `broker.py` | MCP server: routes, editor proxy and lock, shared tools, build and player tools. |
 | `live_reload_tool.py` | `ui_live_reload` / `ui_revert` / `ui_capture` against Unity's Pipeline server (with the project's editor hooks from `project.json`). |
+| `builds.py` | The build queue: request files in `Library/WorktreeBroker/builds/`, state, waiting and withdrawing (`build_player`, `build_status`, `build_list`, `build_withdraw`; see [Player builds](builds.md)). |
+| `players.py` | Player runs through Unity Pipeline's runtime server: presets, launch, commands, logs and stop (`player_start`, `player_command`, `player_list`, `player_log`, `player_stop`; see [Players](players.md#driving-a-development-player-unity-pipeline)). |
+| `test_builds_players.py` | pytest for the build queue's file protocol and the player plumbing, on throwaway folders and a fake Pipeline server. |
 | `worktree_sync.py` | Snapshots and three-way previews. |
 | `integrate.py`, `test_integrate.py` | `integrate`: the combined tree of several worktrees (object-only git); its pytest suite on a throwaway repo. |
 | `broker_state.py` | Shared registry for the dashboard, hooks and MCP (worktrees, sessions, runs). |
@@ -79,12 +82,12 @@ and its approval settings, and clients use them for approvals rather than puttin
 | `housekeeping.py` | Prunes old run data in the background at broker start (once an hour at most); `python housekeeping.py` forces a pass. |
 | `project.json`, `project.example.json` | The project's description (template: `project.example.json`; see [Project configuration](configuration.md#project-configuration)). |
 | `routes.json`, `routes.example.json` | The worktrees served and their routes (template: `routes.example.json`). |
-| `unity-package/` | The Unity package (`com.worktreebroker.unity`): CompileReport, LiveStyles, LiveReload, BrokerCapture, EditorIdleGuard, BrokerFiles. |
+| `unity-package/` | The Unity package (`com.worktreebroker.unity`): CompileReport, LiveStyles, LiveReload, BrokerCapture, EditorIdleGuard, BrokerFiles, and `Editor/BuildQueue.cs` (the build queue and its `[BuildHandler]` hook). |
 | `install.py` | Setup from this machine's paths: `config`, `claude`, `claude-hooks`, `codex`, `all`. Records the Python it ran with in `.python-path` (gitignored) for `Open Dashboard.cmd`. |
 | `install_worktree_defaults.py`, `install_session_hooks.py`, `register_player.py` | Setup helpers (`install_worktree_defaults.py` is `install.py codex`). |
 | `LICENSE` | MIT. The Unity package carries a copy (`unity-package/LICENSE.md`). |
 | `.github/workflows/tests.yml` | Windows CI: compiles every module and runs the pytest suite. In the broker's own repository it runs as is; inside another repository, copy it to that repository's `.github/workflows/`. |
 | `live-reload/` | Prototype standalone-player patcher (Cecil bridge); your project supplies the bridge's C#. |
 | `CHANGELOG.md` | Release notes. |
-| `README.md`, `docs/` | The overview and quick start; the reference pages (configuration, live reload, shared editor, checks and git tools, dashboard, players, this page). |
+| `README.md`, `docs/` | The overview and quick start; the reference pages (configuration, live reload, shared editor, checks and git tools, dashboard, players, player builds, this page). |
 | `.runs/`, `.sync/`, `.sessions/` | Local state: runs, captures, snapshots, chat state (gitignored). |

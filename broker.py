@@ -33,6 +33,8 @@ import live_reload_tool
 import integrate as integrate_tool
 import freshness
 import commit as commit_tool
+import builds
+import players
 
 
 HERE = Path(__file__).resolve().parent
@@ -140,7 +142,7 @@ NO_BYPASS = (f'Do not call Unity MCP directly (mcp__unityMCP__*): {PROJECT_NAME}
 # decides what to do with them. integrate is read-only because it only writes git objects and a scratch folder.
 READ_ONLY_TOOLS = {"broker_status", "worktree_capabilities", "sync_list", "integrate", "integrate_status",
                    "integrate_list", "editor_compile_status", "verify_status", "worktree_freshness", "worktree_target",
-                   "worktree_editor_resource", "bot_status"}
+                   "worktree_editor_resource", "bot_status", "build_status", "build_list", "player_list", "player_log"}
 DESTRUCTIVE_TOOLS = {"ui_revert"}  # drops every live override in the shared editor, other chats' included
 IDEMPOTENT_TOOLS = READ_ONLY_TOOLS | {"ui_revert", "editor_release", "editor_lease", "sync_preview"}
 
@@ -405,6 +407,73 @@ def commit_tools():
                  }, "required": ["paths", "message"], "additionalProperties": False})]
 
 
+def build_tools():
+    return [
+        tool("build_player",
+             "Queue a player build in Main Unity (docs/builds.md). Each request is its own entry, so chats can't overwrite "
+             "each other's; the editor builds them one at a time while idle (not in Play mode, not compiling), from the main "
+             "checkout's files as they are on disk (a worktree's own edits are not included). The project's [BuildHandler] "
+             "decides how it builds. Waits up to 50 s, then returns the build_id for build_status (builds take minutes).",
+             builds.SCHEMA),
+        tool("build_status", "Wait (up to 50 s) for a queued build and return its state: queued (with how many ahead), "
+                             "building, or done with the result, size, time and errors.", builds.ID_SCHEMA),
+        tool("build_list", "List the most recent builds in Main Unity's build queue and their states."),
+        tool("build_withdraw", "Remove one of the queued builds before it starts.", builds.ID_SCHEMA),
+    ]
+
+
+BUILD_TOOLS = {"build_player", "build_status", "build_list", "build_withdraw"}
+
+
+async def call_build_tool(name, arguments, root):
+    if name == "build_player":
+        who = presence.client_label((presence.current() or {}).get("client"))
+        build_id = await asyncio.to_thread(builds.request, requested_by=f"{who} in {Path(root).name}", **arguments)
+        return await asyncio.to_thread(builds.wait, build_id)
+    if name == "build_status":
+        return await asyncio.to_thread(builds.wait, arguments["build_id"])
+    if name == "build_withdraw":
+        return await asyncio.to_thread(builds.withdraw, arguments["build_id"])
+    return await asyncio.to_thread(builds.recent)
+
+
+def player_tools():
+    names = sorted(players.presets())
+    preset_note = f" Presets: {', '.join(names)}." if names else ""
+    return [
+        tool("player_start",
+             "Launch a built development player and connect to its Unity Pipeline server (docs/players.md). Needs a "
+             "development build made with Pipeline's 'Enable in Development & Profiled Builds' on. Returns a run_id for "
+             f"player_command. Several players can run at once; no editor lock is used.{preset_note}",
+             players.START_SCHEMA),
+        tool("player_command",
+             "Run one Unity Pipeline command inside a running player: e.g. 'runtime status', 'console get', 'runtime "
+             "simulate_pointer' (x, y from the bottom-left), 'runtime simulate_key', 'script eval' (code), 'runtime quit', "
+             "or the project's own [CliGroupCommand] commands ('pipeline commands' lists them). Returns Pipeline's reply.",
+             players.COMMAND_SCHEMA),
+        tool("player_list", "List players started through the broker (running ones, or include_stopped).", players.LIST_SCHEMA),
+        tool("player_log", "The last lines of a player's log file.", players.LOG_SCHEMA),
+        tool("player_stop", "Quit a player (Pipeline 'runtime quit'; ended after 10 s if it doesn't go).", players.RUN_SCHEMA),
+    ]
+
+
+PLAYER_TOOLS = {"player_start", "player_command", "player_list", "player_log", "player_stop"}
+
+
+async def call_player_tool(name, arguments, root):
+    if name == "player_start":
+        who = presence.client_label((presence.current() or {}).get("client"))
+        return await asyncio.to_thread(players.start, started_by=f"{who} in {Path(root).name}", **arguments)
+    if name == "player_command":
+        return await asyncio.to_thread(players.command, arguments["command"], arguments.get("parameters"),
+                                       arguments.get("run_id"), arguments.get("timeout", 60))
+    if name == "player_list":
+        return await asyncio.to_thread(players.listing, arguments.get("include_stopped", False))
+    if name == "player_log":
+        return await asyncio.to_thread(players.log_tail, arguments.get("run_id"), arguments.get("lines", 40))
+    return await asyncio.to_thread(players.stop, arguments.get("run_id"))
+
+
 def freshness_tools():
     return [
         tool("worktree_freshness",
@@ -499,6 +568,7 @@ def create_source_server(root, route):
     async def list_tools():
         note_client(server)
         return [*state_tools(), *ui_tools(), *lease_tools(), *compile_tools(), *verify_tools(), *freshness_tools(), *commit_tools(),
+                *build_tools(), *player_tools(),
                 tool("worktree_target", "Show the worktree bound to this source-only session.")]
 
     @server.call_tool()
@@ -530,6 +600,10 @@ def create_source_server(root, route):
         if name in VERIFY_TOOLS:
             result = await call_verify_tool(name, arguments, root)
             return await asyncio.to_thread(with_drift_note, result, root)
+        if name in BUILD_TOOLS:
+            return await call_build_tool(name, arguments, root)
+        if name in PLAYER_TOOLS:
+            return await call_player_tool(name, arguments, root)
         if name == "worktree_target":
             return {"worktree": str(root), "kind": "source", "unity_instance": None}
         raise RuntimeError("This is a source-only worktree. Only Main Unity has editor tools.")
@@ -707,6 +781,8 @@ def create_editor_server(upstream, root, route):
             *compile_tools(),
             *verify_tools(),
             *commit_tools(),
+            *build_tools(),
+            *player_tools(),
             tool("worktree_target", "Resolve this AI session's exact Unity editor target."),
             tool(
                 "worktree_editor_resource",
@@ -752,6 +828,10 @@ def create_editor_server(upstream, root, route):
                                            arguments.get("dry_run", False))
         if name in VERIFY_TOOLS:
             return await call_verify_tool(name, arguments, root)
+        if name in BUILD_TOOLS:
+            return await call_build_tool(name, arguments, root)
+        if name in PLAYER_TOOLS:
+            return await call_player_tool(name, arguments, root)
         blocking = lease.blocking_lease()
         if blocking is not None and lease.seconds_left(blocking) > 30:
             # Refuse before waiting for Unity MCP to start (~18 s on a chat's first editor call).

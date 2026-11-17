@@ -62,7 +62,23 @@
       "-port",
       "{port}"
     ],
-    "ready_marker": "Match started"
+    "ready_marker": "Match started",
+    "presets": {
+      "dev-solo": {
+        "description": "a development build you drive with player_command",
+        "arguments": [
+          "-screen-fullscreen",
+          "0",
+          "-screen-width",
+          "960",
+          "-screen-height",
+          "540",
+          "-port",
+          "{free_port}"
+        ],
+        "env": {}
+      }
+    }
   },
   "process_names": {
     "players": [

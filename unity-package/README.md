@@ -25,12 +25,14 @@ Optional: `com.unity.pipeline` (0.10.0-exp.1 or later) for C# view reload. Witho
 | `LiveReload` | Runtime | Views call `LiveReload.Track(this)` once and mark idempotent rebuild methods `[MethodReload] public void Rebuild()`. After a reload swaps one of those bodies, it reruns it on every tracked live view. `Track` is `[Conditional("UNITY_EDITOR")]`, so players carry none of it. |
 | `BrokerCapture` | Editor | The default capture hook (`ForBroker`): reruns pending reloads, renders the first `UIDocument` over `Camera.main` to a PNG at any size with the editor unfocused, and writes `layout/<capture>.json` (element bounds, classes, fonts, text) beside it. |
 | `EditorIdleGuard` | Editor | Stops Play mode left running while nobody is at the editor (idle, stalled, or running too long unfocused) so compiles and imports aren't blocked. Menu: **Tools > Worktree Broker > Idle Play Mode Guard**. |
+| `BuildQueue` | Editor | Builds the player requests from `build_player` one at a time, while the editor is idle (not in Play mode, not compiling), and writes each result to `Library/WorktreeBroker/builds/`. Its hook is the project's one `static BuildReport Build(BuildPlayerOptions)` marked `[BuildHandler]`; without one it calls `BuildPipeline.BuildPlayer`. See `../docs/builds.md`. |
 | `BrokerFiles` | Editor | The exchange folder, `<project>/Library/WorktreeBroker/`. The broker finds it from its main checkout, so the broker can be installed anywhere. |
 
 A project whose game isn't a single `UIDocument` over `Camera.main` can set its own capture in the broker's
 `project.json` (`editor.capture`) and keep the rest.
 
-## Leave Pipeline's runtime toggles off
+## Pipeline's runtime toggles: development builds only
 
-`com.unity.pipeline` can also run a command server inside players. Keep that off, so a shipped or multiplayer
-build never accepts code reloads.
+`com.unity.pipeline` can also run a command server inside players, which the broker's player tools use
+([Players](../docs/players.md)). Turn on only **Enable in Development & Profiled Builds**, never the release toggle, so a
+shipped or multiplayer build never accepts commands or code reloads. Never hand a development build to other people.

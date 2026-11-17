@@ -37,6 +37,10 @@ import worker, and a fresh worktree's first import is slow, so a few editors can
   combined UI in the main editor.
 - **Worktree drift.** `worktree_freshness` says how far a worktree is behind main and whether its changes overlap main's
   uncommitted work. `worktree_update` does a safe merge or refuses.
+- **Queued player builds.** `build_player` queues a player build in the main editor. Each request is its own file, so two
+  chats can't overwrite each other's, and the editor builds them one at a time while it is idle. See [Player builds](docs/builds.md).
+- **Driving running players.** `player_start` launches a development build and `player_command` runs Unity Pipeline
+  commands inside it, including the project's own. A player can keep running after the chat that started it closes. See [Players](docs/players.md).
 - **The dashboard.** A Tk window shows every worktree, which chat is running or waiting for you, who holds the editor,
   the last compile, Unity and player memory, and token use per worktree and chat, read from local transcripts.
 
@@ -66,7 +70,8 @@ import worker, and a fresh worktree's first import is slow, so a few editors can
 - git, and [uv](https://docs.astral.sh/uv/) for `uvx`, which starts Unity's MCP server (`mcpforunityserver==10.3.0`).
 - Unity 6 (tested on 6000.4) with the Unity project at the repository root, the `com.coplaydev.unity-mcp` package (keep
   it matching the pinned server) and this repository's `unity-package/` (`com.worktreebroker.unity`).
-- Optional: `com.unity.pipeline` (0.10.0-exp.1 or later) for C# view reload. Without it, only stylesheets reload.
+- Optional: `com.unity.pipeline` (0.10.0-exp.1 or later; 1.0.0 tested) for C# view reload and the player tools. Without
+  it, only stylesheets reload and `player_*` has nothing to talk to.
 - An MCP client: Claude Code or Codex. Other MCP clients can call the tools, but chat state on the dashboard comes from
   Claude Code and Codex hooks.
 
@@ -148,7 +153,8 @@ Start any session by calling `worktree_capabilities`: it says which route you're
 | [The shared editor](docs/shared-editor.md) | Pinning, the lock and time limits, the editor lease, compile status, the activity log, the idle Play mode guard |
 | [Checks and git tools](docs/checks-and-git.md) | `verify` and bringing your own compile check, worktree drift, `commit_paths`, `integrate`, sync snapshots |
 | [The dashboard](docs/dashboard.md) | Pages, chat states, the editor line, machine headroom, the Usage page |
-| [Bot matches](docs/players.md) | The player route: `bot_start`, `bot_status`, `preview_patch` |
+| [Players](docs/players.md) | The player route (`bot_start`, `bot_status`, `preview_patch`), and driving a development build through Unity Pipeline (`player_start`, `player_command`, presets) |
+| [Player builds](docs/builds.md) | The build queue: `build_player`, `build_status`, `build_list`, `build_withdraw`, and the project's `[BuildHandler]` hook |
 | [Reference](docs/reference.md) | Token cost, tool annotations, troubleshooting, every file |
 | [Unity package](unity-package/README.md) | The editor side: install, parts, Pipeline toggles |
 | [Standalone player patch](live-reload/README.md) | The prototype player patcher and its bridge |
@@ -166,5 +172,6 @@ Start any session by calling `worktree_capabilities`: it says which route you're
   compiled into the main editor. Everything else a worktree changes reaches the main editor only once it is merged into
   the main checkout.
 - `verify` runs checks you configure. The broker ships no compile check of its own (see [Bring your own compile check](docs/checks-and-git.md#bring-your-own-compile-check)).
-- The test suite is small (`python -m pytest`): `integrate`, `install.py`, `commit.py --untrack` and the default routes.
-  The other tools have no automated tests yet.
+- The test suite is small (`python -m pytest`): `integrate`, `install.py`, `commit.py --untrack`, the default routes,
+  the build queue's file protocol and the player tools against a fake Pipeline server. The other tools have no automated
+  tests yet.

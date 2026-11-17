@@ -4,6 +4,15 @@ Worktree Broker for Unity.
 
 ## Unreleased
 
+- Build queue: `build_player`, `build_status`, `build_list` and `build_withdraw` queue player builds in the main editor, one
+  at a time while it is idle. Each request is its own file, so two chats can't overwrite each other's. The project's one
+  `[BuildHandler]` method (in the package's `BuildQueue`) decides how it builds. See `docs/builds.md`.
+- Player tools through Unity Pipeline: `player_start` (with `player.presets` in `project.json`), `player_command`,
+  `player_list`, `player_log` and `player_stop` drive a running development build, including the project's own
+  `[CliGroupCommand]` commands. See `docs/players.md`.
+- Players outlive the broker: a player started by `player_start` can keep running after the chat or broker that started it
+  closes. Its run record says whether it does.
+- Tested with `com.unity.pipeline` 1.0.0 (0.10 also worked).
 - Machine page measures what fills memory and the disk: reserved memory (private commit) next to the working set for every
   Unity row and the largest process groups, sorted by reserved; the page file's size, use, peak and sizing; free space on
   its drive; leftover helper processes; and "room for more" from the tighter of spare RAM and spare commit, saying which.
