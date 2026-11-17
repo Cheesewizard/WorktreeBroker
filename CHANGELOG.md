@@ -2,6 +2,17 @@
 
 Worktree Broker for Unity.
 
+## Unreleased
+
+- Machine page measures what fills memory and the disk: reserved memory (private commit) next to the working set for every
+  Unity row and the largest process groups, sorted by reserved; the page file's size, use, peak and sizing; free space on
+  its drive; leftover helper processes; and "room for more" from the tighter of spare RAM and spare commit, saying which.
+- GPU cards list what holds memory on each card, with the model each process runs (from `-m`/`--model`, a model file
+  argument, a `--config` JSON's `models`, or a Python script name), and flag **spill**: on a discrete card, a process with
+  512 MiB or more of its GPU memory in shared (system) memory. Spill shows on the card, on the Overview meter (amber) and
+  as a banner.
+- A `git worktree list` timeout keeps the last list, retries every 2 s and says why; a recovered refresh clears the line.
+
 ## 0.1.0 (2026-11-15)
 
 The first public release. Windows only; tested with Unity 6000.4.

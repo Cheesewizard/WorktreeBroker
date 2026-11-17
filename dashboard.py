@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import json
 import os
+import subprocess
 from pathlib import Path
 import time
 
@@ -28,6 +29,19 @@ from session_control import inspect, pause, recover_next, resume, session_host
 from windows import confirm_focus, jump_to_window
 
 GIB = 1024 ** 3
+
+
+def refresh_failure_text(error, since, attempts, have_list=False):
+    """The status bar line for a refresh that keeps failing: what failed, since when, and that it is retrying.
+    A git timeout says why it usually happens (the machine is paging or busy) instead of quoting the command."""
+    started = datetime.fromtimestamp(since).strftime("%H:%M:%S")
+    retry = f"retrying every 2 s (attempt {attempts}, failing since {started})"
+    if isinstance(error, subprocess.TimeoutExpired):
+        command = error.cmd if isinstance(error.cmd, str) else " ".join(map(str, error.cmd or []))
+        what = "git worktree list" if "worktree" in command else "git"
+        kept = "Showing the last worktree list; editor and chat states are still live. " if have_list else ""
+        return (f"{what} took over {error.timeout:g} s (the machine is busy or paging, see Machine). {kept}{retry}.")
+    return f"Refresh failed: {error}. {retry[0].upper()}{retry[1:]}."
 ACTIVE_STATES = {"Needs you", "Working", "Working? (quiet)", "Your turn", "Connected"}
 RECENT_SECONDS = 6 * 3600  # Overview also lists chats that stopped within this window
 IDLE_WORKTREE_SECONDS = 24 * 3600
@@ -88,7 +102,7 @@ class Dashboard:
         self.editor_future = self.future = self.performance_future = self.control_task = None
         self.recovery_queue, self.recovering = [], None
         self.sort_column, self.sort_reverse = "ai", False
-        self.performance_sort, self.performance_reverse = "ram", True
+        self.performance_sort, self.performance_reverse = "commit", True
         self.last_sample = None
         self.connected = bool(os.environ.get("BROKER_CODEX_URL"))
         self.player_routes = {
@@ -98,6 +112,8 @@ class Dashboard:
         self.worktree_cache, self.cache_until = [], 0
         self.editor, self.editor_until, self.play_since = None, 0, None
         self.updated_at, self.read_seconds = None, 0
+        # A refresh that keeps failing: (first failure time, attempts), the last git timeout and the line shown for it.
+        self.list_failure, self.list_timeout, self.failure_text, self.poll_failure = None, None, None, None
         self.message = tk.StringVar(value=f"Discovering {PROJECT_NAME} worktrees…")
         self.freshness = tk.StringVar(value="Waiting for the first refresh…")
         self.show_idle = tk.BooleanVar(value=False)
@@ -874,35 +890,59 @@ class Dashboard:
         top = self.machine_top = ttk.Frame(page)
         top.pack(fill="x")
         top.columnconfigure((0, 1, 2, 3), weight=1, uniform="machine")
-        self.machine_cards = {}
+        self.machine_cards, self.gpu_users = {}, {}
         for column, (key, title) in enumerate((("cpu", "CPU"), ("memory", "Memory"), ("gpu0", "GPU"), ("gpu1", "GPU"))):
             card = ui.Card(top, title)
             card.grid(row=0, column=column, sticky="nsew", padx=(0 if column == 0 else 12, 0))
             fields = []
-            for _ in range(2):
-                label = ttk.Label(card, text="—", style="CardMuted.TLabel")
-                label.pack(anchor="w")
+            # Memory also shows the page file and the free space on its drive: a full drive is what breaks writes.
+            for _ in range(4 if key == "memory" else 2):
+                label = ttk.Label(card, text="—", style="CardMuted.TLabel", justify="left")
+                label.pack(anchor="w", fill="x")
+                label.bind("<Configure>", lambda event, label=label: label.configure(
+                    wraplength=max(ui.px(120), event.width)))
                 meter = ui.Meter(card, height=10)
                 meter.pack(fill="x", pady=(ui.px(3), ui.px(12)))
                 fields.append((label, meter))
+            if key.startswith("gpu"):
+                # Who holds memory on this card (the model each process runs) and how much of it spilled to RAM.
+                spill = ttk.Label(card, text="", style="CardMuted.TLabel", justify="left")
+                spill.pack(anchor="w", fill="x")
+                users = ttk.Label(card, text="", style="Value.TLabel", justify="left")
+                users.pack(anchor="w", fill="x", pady=(ui.px(6), 0))
+                spilled = ttk.Label(card, text="", style="CardWarn.TLabel", justify="left")
+                for label in (spill, users, spilled):
+                    label.bind("<Configure>", lambda event, label=label: label.configure(
+                        wraplength=max(ui.px(120), event.width)))
+                self.gpu_users[key] = (spill, users, spilled)
             self.machine_cards[key] = (card, fields)
         self.capacity = ttk.Label(page, text="", style="TLabel", font=(self.fonts["ui"], 11, "bold"),
                                   wraplength=ui.px(900), justify="left")
         self.capacity.pack(anchor="w", fill="x", pady=(ui.px(16), ui.px(8)))
         self.capacity.bind("<Configure>", lambda event: self.capacity.configure(wraplength=event.width))
+        # The footer is packed before the table so the table, not the footer, gives way when the window is short.
+        footer = ttk.Frame(page)
+        footer.pack(side="bottom", fill="x", pady=(ui.px(8), 0))
+        self.consumers = ttk.Label(footer, text="", style="Muted.TLabel", wraplength=ui.px(900), justify="left")
+        self.consumers.pack(anchor="w", fill="x")
+        # Many leftover command-line helpers (dotnet, powershell, python, claude…), with their count and reservation.
+        self.helper_warning = ttk.Label(footer, text="", style="Warn.TLabel", wraplength=ui.px(900), justify="left")
+        for label in (self.consumers, self.helper_warning):
+            label.bind("<Configure>", lambda event, label=label: label.configure(wraplength=max(ui.px(300), event.width)))
         card = ui.Card(page, padding=ui.px(1))
         card.pack(fill="both", expand=True)
-        columns = (("#0", "Worktree / project", 250, "w"), ("kind", "Process", 110, "w"), ("pid", "PID", 80, "w"),
-                   ("cpu", "CPU with helpers", 120, "e"), ("ram", "RAM with helpers", 140, "e"), ("helpers", "Helpers", 130, "e"),
-                   ("gpu", "GPU memory", 110, "e"), ("note", "Note", 150, "w"))
+        # "Reserved" is private commit (what RAM plus the page file must back, and what grows the page file); "in RAM" is
+        # the working set. A parked editor can reserve 12 GB while only 3 GB is in RAM, so the table sorts by reserved.
+        columns = (("#0", "Worktree / project", 230, "w"), ("kind", "Process", 100, "w"), ("pid", "PID", 70, "w"),
+                   ("cpu", "CPU with helpers", 115, "e"), ("commit", "Reserved with helpers", 150, "e"),
+                   ("ram", "In RAM with helpers", 135, "e"), ("helpers", "Helpers (reserved)", 140, "e"),
+                   ("gpu", "GPU memory", 100, "e"), ("note", "Note", 140, "w"))
         frame, self.performance_table = ui.scrolled_tree(card, columns, stretch="#0")
         frame.pack(fill="both", expand=True)
         self.performance_titles = {key: title for key, title, *_ in columns}
         for key in self.performance_titles:
             self.performance_table.heading(key, command=lambda column=key: self.sort_performance(column))
         self.show_performance_arrows()
-        self.consumers = ttk.Label(page, text="", style="Muted.TLabel", wraplength=ui.px(900), justify="left")
-        self.consumers.pack(anchor="w", pady=(ui.px(8), 0))
 
     def poll_performance(self):
         if self.performance_future is not None or self.page not in {"overview", "machine"}:
@@ -929,11 +969,11 @@ class Dashboard:
         low = free < 2.0
         ram_colour = ui.BAD if low else ui.WARN if free < 4.0 else ui.GOOD
         ram_text = f"RAM  {used:.1f} of {total:.1f} GiB  ·  {free:.2f} GiB free"
-        system = sample["system"]
-        commit_text, commit_fraction = "Windows commit unavailable", 0
-        if system:
-            commit_fraction = system["committed"] / max(1, system["commit_limit"])
-            commit_text = f"Commit  {system['committed'] / GIB:.0f} of {system['commit_limit'] / GIB:.0f} GiB"
+        from performance import describe
+
+        words = describe(sample)
+        levels = {"ok": ui.GOOD, "warn": ui.WARN, "error": ui.BAD}  # explicit: a 98 % full 2 TB drive is fine
+        commit_text, commit_fraction = words["commit"], words["commit_fraction"]
         cpu = sample.get("cpu")
         cpu_text = (f"CPU  {cpu:.0f}% of {sample['logical_cpus']} logical processors" if cpu is not None
                     else "CPU  measuring…")
@@ -947,8 +987,12 @@ class Dashboard:
                                      else ("Dedicated Usage", adapter["dedicated_max"]))
             value = usage.get(field) or 0
             name = adapter["name"].replace("AMD Radeon(TM) ", "Radeon ")
-            meters.append((f"gpu{index}", f"{name}  ·  {value / GIB:.1f} of {capacity_bytes / GIB:.1f} GiB "
-                           f"{'shared' if integrated else 'dedicated'}", value / max(1, capacity_bytes), None))
+            spilled = words["gpus"][index]["spilled"]
+            text = (f"{name}  ·  {value / GIB:.1f} of {capacity_bytes / GIB:.1f} GiB "
+                    f"{'shared' if integrated else 'dedicated'}")
+            if spilled:
+                text += f"  ·  {spilled / GIB:.1f} GiB spilled to RAM"
+            meters.append((f"gpu{index}", text, value / max(1, capacity_bytes), ui.WARN if spilled else None))
         shown = set()
         for key, text, fraction, colour in meters:
             row, label, meter = self.overview_meters[key]
@@ -960,25 +1004,26 @@ class Dashboard:
         for key, (row, _, _) in self.overview_meters.items():
             if key not in shown:
                 row.pack_forget()
-        room = sample.get("room") or {}
-        players, editor = room.get("players", 0), room.get("editor", False)
-        capacity = (f"{room.get('editors_running', 0)} Unity editor{'s' if room.get('editors_running') != 1 else ''} "
-                    f"running  ·  room for {players} more player{'s' if players != 1 else ''}  ·  "
-                    f"{'room' if editor else 'no room'} for another editor  (keeping 2 GiB free)")
-        self.room_line.configure(text=("No room for another editor" if not editor else "Room for another editor")
-                                 + f" · {players} more player{'s' if players != 1 else ''}")
-        if low:
-            self.machine_warning.configure(text=f"Memory is low: {free:.1f} GiB free. Close an editor or a player "
-                                                "before starting another.")
+        capacity = words["capacity"]
+        self.room_line.configure(text=words["room_short"])
+        banners = words["banners"]
+        worst = "error" if any(level == "error" for level, _ in banners) else "warn" if banners else "ok"
+        if banners:
+            # The Overview card shows the most serious one; the Machine page shows them all.
+            level, message = next((item for item in banners if item[0] == "error"), banners[0])
+            self.machine_warning.configure(text=message, style="Error.TLabel")
             if not self.machine_warning.winfo_ismapped():
                 self.machine_warning.pack(anchor="w", fill="x", pady=(0, ui.px(10)),
                                           before=self.overview_meters["ram"][0])
         else:
             self.machine_warning.pack_forget()
-        self.chip_memory.set(f"RAM {used / total:.0%}", "error" if low else "warn" if free < 4.0 else "ok")
+        ram_level = "error" if low else "warn" if free < 4.0 else "ok"
+        chip_level = max(ram_level, worst, key=["ok", "warn", "error"].index)
+        disk_note = f"  ·  {words['disk'].split('  ')[0]} low" if words["disk_level"] == "error" else ""
+        self.chip_memory.set(f"RAM {used / total:.0%}{disk_note}", chip_level)
         self.chip_cpu.set("CPU …" if cpu is None else f"CPU {cpu:.0f}%",
                           "ok" if cpu is None or cpu < 75 else "warn" if cpu < 90 else "error")
-        self.rail.badge("machine", "!" if low else "", "error")
+        self.rail.badge("machine", "!" if worst == "error" or low else "", "error")
 
         # Machine page
         _, cpu_fields = self.machine_cards["cpu"]
@@ -993,6 +1038,10 @@ class Dashboard:
         memory_fields[0][1].set(used / max(1, total), ram_colour)
         memory_fields[1][0].configure(text=commit_text)
         memory_fields[1][1].set(commit_fraction)
+        memory_fields[2][0].configure(text=words["page_file"])
+        memory_fields[2][1].set(words["page_file_fraction"], levels[words["page_file_level"]])
+        memory_fields[3][0].configure(text=words["disk"])
+        memory_fields[3][1].set(words["disk_fraction"], levels[words["disk_level"]])
         for index in range(2):
             card, fields = self.machine_cards[f"gpu{index}"]
             if index >= len(sample["gpus"]):
@@ -1008,25 +1057,38 @@ class Dashboard:
                 label.configure(text=f"{title}  {value / GIB:.2f} of {capacity_bytes / GIB:.2f} GiB" if value is not None
                                 else f"{title}  —")
                 meter.set((value or 0) / max(1, capacity_bytes))
-        if low:
-            fg, bg = ui.STATES["error"]
-            self.machine_banner.configure(text=f"Memory is low: {free:.2f} GiB free. Unity editors and players need "
-                                               "about 5 GiB and 1 GiB. Close something before starting more.",
+            gpu_words = words["gpus"][index]
+            spill, users, spilled = self.gpu_users[f"gpu{index}"]
+            spill.configure(text=gpu_words["spill_line"],
+                            style="CardWarn.TLabel" if gpu_words["spilled"] else "CardMuted.TLabel")
+            fits = [text for text, over in gpu_words["users"] if not over]
+            overs = [text for text, over in gpu_words["users"] if over]
+            users.configure(text=chr(10).join(fits) if fits or overs else "Nothing big on this card")
+            spilled.configure(text=chr(10).join(overs))
+            if overs and not spilled.winfo_ismapped():
+                spilled.pack(anchor="w", fill="x", pady=(ui.px(4), 0))
+            elif not overs:
+                spilled.pack_forget()
+        if banners:
+            fg, bg = ui.STATES[worst]
+            self.machine_banner.configure(text="\n".join(message for _, message in banners),
                                           foreground=fg, background=bg)
             self.machine_banner.pack(fill="x", pady=(0, ui.px(12)), before=self.machine_top)
         else:
             self.machine_banner.pack_forget()
         self.capacity.configure(text=capacity)
-        top = "  ·  ".join(f"{name} {size / GIB:.1f} GiB" for name, size in sample["top"])
-        kernel = (f"\nKernel pools  ·  {system['nonpaged'] / GIB:.2f} GiB nonpaged  ·  "
-                  f"{system['paged_resident'] / GIB:.2f} GiB paged resident") if system else ""
-        busiest = "  ·  ".join(f"{name} {share:.0f}%" for name, share in sample.get("top_cpu", []))
-        busiest = f"\nBusiest process groups by CPU  ·  {busiest}" if busiest else ""
-        self.consumers.configure(text=f"Largest process groups by working set  ·  {top}{busiest}{kernel}")
+        self.consumers.configure(text=words["consumers"])
+        if words["helpers"]:
+            self.helper_warning.configure(text=words["helpers"])
+            if not self.helper_warning.winfo_ismapped():
+                self.helper_warning.pack(anchor="w", pady=(ui.px(6), 0))
+        else:
+            self.helper_warning.pack_forget()
         lines = [f"{item['kind']}  ·  {Path(item['name']).name or item['name']}  ·  "
-                 f"{item['ram'] / GIB:.1f} GiB" + ("  · not a worktree" if item.get("note") == "not a worktree"
-                                                   else f"  ({item['note']})" if item.get("note") else "")
-                 for item in sorted(sample["targets"], key=lambda item: -item["ram"])[:5]]
+                 f"{item.get('commit', item['ram']) / GIB:.1f} GiB reserved, {item['ram'] / GIB:.1f} in RAM"
+                 + ("  · not a worktree" if item.get("note") == "not a worktree"
+                    else f"  ({item['note']})" if item.get("note") else "")
+                 for item in sorted(sample["targets"], key=lambda item: -item.get("commit", item["ram"]))[:5]]
         self.unity_list.configure(text=chr(10).join(["Unity processes", *lines]) if lines
                                   else "No Unity editor or player is running.")
         self.last_sample = sample
@@ -1037,24 +1099,27 @@ class Dashboard:
             return
         keys = {"#0": lambda item: item["name"].casefold(), "kind": lambda item: item["kind"].casefold(),
                 "pid": lambda item: item["pid"], "cpu": lambda item: item.get("cpu") or 0, "ram": lambda item: item["ram"],
-                "helpers": lambda item: item.get("helper_ram", 0), "gpu": lambda item: item["gpu"] or 0,
+                "commit": lambda item: item.get("commit", 0),
+                "helpers": lambda item: item.get("helper_commit", 0), "gpu": lambda item: item["gpu"] or 0,
                 "note": lambda item: item.get("note", "")}
         ordered = sorted(self.last_sample["targets"], key=keys[self.performance_sort], reverse=self.performance_reverse)
         table = self.performance_table
         table.delete(*table.get_children())
         for item in ordered:
             gpu = f"{item['gpu'] / GIB:.2f} GiB" if item["gpu"] is not None else "—"
-            helpers = f"{item['helpers']}  ·  {item['helper_ram'] / GIB:.2f} GiB" if item.get("helpers") else "—"
+            helpers = (f"{item['helpers']}  ·  {item.get('helper_commit', 0) / GIB:.2f} GiB" if item.get("helpers")
+                       else "—")
             cpu = f"{item['cpu']:.1f}%" if item.get("cpu") is not None else "—"
             table.insert("", "end", text=item["name"], values=(
-                item["kind"], item["pid"], cpu, f"{item['ram'] / GIB:.2f} GiB", helpers, gpu, item.get("note", "")),
+                item["kind"], item["pid"], cpu, f"{item.get('commit', 0) / GIB:.2f} GiB", f"{item['ram'] / GIB:.2f} GiB",
+                helpers, gpu, item.get("note", "")),
                 tags=("warn",) if item.get("note") else ())
 
     def sort_performance(self, column):
         if self.performance_sort == column:
             self.performance_reverse = not self.performance_reverse
         else:
-            self.performance_sort, self.performance_reverse = column, column in {"cpu", "ram", "helpers", "gpu", "pid"}
+            self.performance_sort, self.performance_reverse = column, column in {"cpu", "commit", "ram", "helpers", "gpu", "pid"}
         self.show_performance_arrows()
         self.fill_performance_table()
 
@@ -1068,8 +1133,19 @@ class Dashboard:
     def read(self):
         started = time.monotonic()
         if started >= self.cache_until:
-            self.worktree_cache = worktrees()
-            self.cache_until = started + 10
+            try:
+                self.worktree_cache = worktrees()
+                self.cache_until = started + 10
+                self.list_failure = None
+            except subprocess.TimeoutExpired as error:
+                # git is slow when the machine is paging. Keep the last list (worktrees rarely change) so editor and
+                # chat states stay fresh, and retry the list on the next poll instead of in 10 s.
+                since, attempts = self.list_failure or (time.time(), 0)
+                self.list_failure = (since, attempts + 1)
+                self.cache_until = started
+                if not self.worktree_cache:
+                    raise
+                self.list_timeout = error
         rows = snapshot(self.worktree_cache)
         self.read_seconds = time.monotonic() - started
         return rows
@@ -1080,11 +1156,27 @@ class Dashboard:
         if not self.future.done():
             self.root.after(100, self.poll)
             return
+        error = None
         try:
             self.update_rows(self.future.result())
             self.updated_at = time.time()
-        except Exception as error:  # noqa: BLE001
-            self.message.set(f"Refresh failed: {error}")
+            self.poll_failure = None
+        except Exception as failure:  # noqa: BLE001
+            error = failure
+            if not isinstance(failure, subprocess.TimeoutExpired):
+                since, attempts = self.poll_failure or (time.time(), 0)
+                self.poll_failure = (since, attempts + 1)
+        # A whole refresh that failed, or one that only fell back to the last worktree list after a git timeout.
+        failing = self.poll_failure if error is not None and self.poll_failure else self.list_failure
+        if failing:
+            text = refresh_failure_text(error or self.list_timeout, *failing, have_list=error is None)
+            self.failure_text = text
+            self.message.set(text)
+        elif self.failure_text:
+            # Recovered: drop the failure line unless something else has replaced it since.
+            if self.message.get() == self.failure_text:
+                self.message.set(f"Refresh recovered at {datetime.now():%H:%M:%S}.")
+            self.failure_text = None
         self.future = None
         self.root.after(2000, self.poll)
 

@@ -59,8 +59,9 @@ and its approval settings, and clients use them for approvals rather than puttin
 | `integrate.py`, `test_integrate.py` | `integrate`: the combined tree of several worktrees (object-only git); its pytest suite on a throwaway repo. |
 | `broker_state.py` | Shared registry for the dashboard, hooks and MCP (worktrees, sessions, runs). |
 | `dashboard.py`, `dashboard_ui.py` | The dashboard's pages and its look (palette, styles, cards, meters). |
-| `windows.py`, `performance.py`, `gpu_adapters.py` | Window focus, memory and GPU counters. |
-| `procs.py` | The whole process table (name, parent, working set, CPU time, start time) in one Windows call. |
+| `windows.py`, `performance.py`, `gpu_adapters.py` | Window focus, memory, page file, disk and GPU counters; the Machine page's wording (`describe`). |
+| `test_machine.py` | pytest for the Machine page: room budgets, leftover helpers, page file and disk warnings, wording, the refresh failure line. |
+| `procs.py` | The whole process table (name, parent, working set, private commit, CPU time, start time) and the page files, one Windows call each. |
 | `session_hook.py`, `session_control.py`, `session_refresh.py` | Codex lifecycle hooks and pause/resume/recover. |
 | `broker_client.py` | Command-line access to the tools. |
 | `activity.py` | The call log (`.runs/activity.jsonl`, with client and pid) and the editor's last-use stamp. |

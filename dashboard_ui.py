@@ -87,6 +87,8 @@ def apply(root):
     style.configure("Value.TLabel", background=CARD, foreground=TEXT, font=(ui, 10))
     style.configure("Big.TLabel", background=CARD, foreground=TEXT, font=(names["display"], 13))
     style.configure("Error.TLabel", background=CARD, foreground=STATES["error"][0], font=(ui, 9))
+    style.configure("Warn.TLabel", background=BG, foreground=STATES["warn"][0], font=(ui, 9, "bold"))
+    style.configure("CardWarn.TLabel", background=CARD, foreground=STATES["warn"][0], font=(ui, 9, "bold"))
     style.configure("TCheckbutton", background=BG, foreground=TEXT)
     style.map("TCheckbutton", background=[("active", BG)])
 

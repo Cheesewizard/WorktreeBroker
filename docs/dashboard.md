@@ -71,11 +71,52 @@ name is the client ("Codex in 857f (broker 1234)"). No prompts or transcripts ar
 
 **Start player** launches the bot route's match, with the same checks as `bot_start`.
 
-**Performance tab.** CPU, physical RAM, Windows commit, and dedicated and shared memory per GPU, then a line answering
-"can I start something?": how many Unity editors are running, and whether there is room for another player (about
-1 GiB) or editor (about 5 GiB) while keeping 2 GiB free. The table lists **every** Unity editor and project player on
-the machine, not only the worktrees' own: one row per process, with its helper processes (import workers, shader
-compilers and similar) folded in as a count and total. An editor whose project isn't a worktree is marked **not a worktree** in amber. Every header sorts.
+**Machine page.** CPU, memory and dedicated and shared memory per GPU, then a line answering "can I start something?",
+then one row per Unity editor or project player on the machine (not only the worktrees' own), with its helper processes
+(import workers, shader compilers and similar) folded in. An editor whose project isn't a worktree is marked **not a
+worktree** in amber. Every header sorts.
+
+**Models on each GPU and spill** (2026-11-17). Each GPU card lists the processes holding memory on it, biggest first
+(128 MiB or more dedicated, or 512 MiB or more shared; six at most, then "+N more"), each with what it runs: the model
+file from `-m` / `--model` or a model-file argument (`.gguf`, `.safetensors`, `.onnx`, ...; a generic name such as
+`model.gguf` gets its folder), the models a `--config` JSON lists (llama.cpp-style servers; a lazily loading server lists
+what it may load), or the Python script. The command line is read once per process (`psutil`), only for listed processes.
+
+On a discrete card, **shared usage** is memory the GPU reaches over PCIe in system RAM. A few hundred MiB per app is normal
+staging, so a process counts as **spilled** at 512 MiB or more shared. It is listed in amber under the card with its
+spilled amount, the card shows *Spilled to system RAM N GiB*, the Overview meter turns amber and adds the amount, and a
+banner names the model: free VRAM and restart it, because a model loaded while the card was full stays spilled. An
+integrated GPU's memory is all shared, so spill never counts there and its list shows dedicated plus shared. The counts
+come from the per-process, per-adapter `GPU Process Memory` counters the page already reads (`performance.gpu_users`,
+`describe_gpu`; tested in `test_machine.py`). First seen 2026-11-17: a VoxCPM2 server (`audiocpp_server`) held 1.1 GiB
+dedicated and 2.9 GiB shared on an 8 GiB RX 7700S.
+
+Memory is measured two ways, because they answer different questions (2026-11-16: C: filled when the page file grew to
+47 GB under 72 GB of commit, while the page still showed the editor at its 5 GiB working set):
+
+- **In RAM** is the working set: what sits in physical memory now. It decides whether things page.
+- **Reserved** is private commit (Task Manager's *Commit size*): memory a process has reserved that RAM plus the page
+  file must back. Windows refuses, or grows the page file, when the total reaches the commit limit. A parked editor
+  can reserve 12 GB with a 3 GB working set, so the table and the "largest process groups" footer sort by reserved and
+  show in-RAM next to it. Both come from the same process-table call (`procs.py`: `WorkingSetSize`, `PagefileUsage`).
+
+The **Memory card** shows RAM, reserved against the commit limit (with the headroom), the **page file** (size on disk,
+in use, peak, system-managed or fixed; amber once it is bigger than RAM, red at twice RAM) and **free space on the page
+file's drive** (amber under 25 GiB, red under 10 GiB). A system-managed page file only shrinks after a restart, so a
+banner explains a page file that has grown past RAM. The page-file numbers come from one
+`NtQuerySystemInformation(SystemPageFileInformation)` call (the same numbers as `Win32_PageFileUsage`, without WMI); the
+system-managed flag from the `PagingFiles` registry value, read once.
+
+**Room for more.** Two budgets, and the tighter one decides: spare RAM (available minus 2 GiB; an editor needs about
+5 GiB, a player about 1) and spare commit (limit minus committed minus 4 GiB; an editor reserves about 10 GiB, a player
+about 3). The line says which budget limited it and shows both.
+
+**Leftover helpers.** Command-line helpers (dotnet, powershell, pwsh, python, claude, node, bash, git, uv) are counted per
+name; a name with 10 or more instances, or 2 GiB or more reserved, is listed in amber under the table with its count, its
+reservation and how many instances have lost their parent (the likeliest leftovers).
+
+**Banners** at the top of the page (the most serious one also on the Overview card): RAM under 2 GiB free, commit at 90 %
+of the limit or more, a grown page file, and a nearly full page-file drive.
 
 **CPU** is a share of the whole machine (all logical processors), like Task Manager, averaged over the time since the
 previous sample (5 s while the Overview or Machine page is open), so the first sample after opening shows "measuring".
@@ -83,8 +124,14 @@ It appears as a header chip, a meter on the Overview, a card on the Machine page
 and players together), a **CPU with helpers** column, and the busiest process groups under the table. Per-process CPU
 time comes from the same process-table call (user plus kernel time), keyed by pid and start time so a reused pid never
 borrows another process's time; the machine total is Windows' own (psutil). The per-process sum runs below the total:
-interrupt time and processes that exited during the interval belong to no running process. Samples take about 0.05 s, because the
-whole process table comes from one Windows call (`procs.py`, `NtQuerySystemInformation`).
+interrupt time and processes that exited during the interval belong to no running process. The process table, page files,
+memory counters and disk free take about 0.1 s together, because the whole process table comes from one Windows call (`procs.py`,
+`NtQuerySystemInformation`); the GPU memory counters take most of a sample (about 1.7 s on a busy machine).
+
+**Refresh failures.** `git worktree list` has a 5 s limit. When it times out (the machine is busy or paging), the
+dashboard keeps the last worktree list so editor and chat states stay live, retries the list every 2 s, and the status
+bar says so with the attempt count and the time it started failing. When a refresh succeeds again the line changes to
+"Refresh recovered at ..." instead of leaving a stale error.
 
 **AI session controls** (Codex only; needs `BROKER_CODEX_URL` pointing at a loopback Codex App Server, optional
 `BROKER_CODEX_TOKEN`). **Pause AI** interrupts a running turn. **Resume AI** continues an interrupted chat in its own
