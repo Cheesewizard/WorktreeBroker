@@ -164,7 +164,8 @@ def capture(pipeline, route_name, width, height):
     result = pipeline.run("script eval", code=code, timeout=30)
     if not path.is_file():
         raise RuntimeError(f"The capture did not produce a file: {result}")
-    return path, (result or {}).get("result")
+    # Pipeline's "script eval" has answered with a dict ({"result": ...}) and, since late 2026-11, with the bare value
+    return path, result.get("result") if isinstance(result, dict) else result
 
 
 def live_reload(root, route_name, source=None, styles=(), backend="interpreter", capture_after=True, width=1280, height=720,
@@ -229,7 +230,9 @@ def revert_all():
               if EDITOR_HOOKS.get("style_revert") else {"result": "no live-style hook configured"})
     # Not `script.methodreload cleanup`: it also requests a domain reload, too disruptive for a shared editor.
     code = pipeline.run("script eval", code=CLEAR_RELOADS_CODE, timeout=30)
-    return {"styles": (styles or {}).get("result"), "code": (code or {}).get("result")}
+    def value(reply):   # dict ({"result": ...}) or, since late 2026-11, the bare value
+        return reply.get("result") if isinstance(reply, dict) else reply
+    return {"styles": value(styles), "code": value(code)}
 
 
 def capture_only(route_name, width=1280, height=720, view="fit", region=None, element=None):
