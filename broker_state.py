@@ -278,6 +278,8 @@ def snapshot(rows=None):
 
     for path in RUNS.glob("*/*/run.json"):
         run = read_json(path)
+        if not run.get("worktree"):
+            continue  # Older standalone run records did not store the originating worktree.
         row = known.get(Path(run["worktree"]).resolve())
         if row is not None and run["pid"] in windows and player_running(run):
             row["windows"].append(dict(

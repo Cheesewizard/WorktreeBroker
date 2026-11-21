@@ -64,6 +64,34 @@ The project's own commands are static methods tagged `[CliGroupCommand(group, de
 `defineConstraints` carry both `UNITY_EDITOR || ENABLE_PROFILER` and `UNITY_EDITOR || ENABLE_RUNTIME_PIPELINE_DEV`, so
 release builds leave them out. The broker only carries the commands. What they do is the project's business.
 
+### Parallel UI previews
+
+Use `preview_start` for work that can run in a development player, especially when `broker_status` shows
+another session has the editor. It launches a fresh process from the latest successful preview build.
+Each process has its own run ID and can be driven through `player_command` and captured with `player_capture`.
+Always pass the run ID returned by `preview_start`.
+For a task that can use either target, pass `standalone_ok: true` to `editor_lease`. On contention it returns
+`leased: false` and the standalone preview or its queued build ID. Editor-only tasks use an ordinary lease.
+
+If the cache is empty, the tool returns a queued build ID. Concurrent requests share that build. Check
+`build_status` and call `preview_start` again after it succeeds. A cold build or a refresh still needs Main
+Unity idle in Edit mode. An existing preview stays usable while a refresh is queued or building.
+Use `preview_start {"refresh": true}` to request an updated build from the saved files in Main and use the
+returned build ID to check when it is available.
+
+Projects opt in with `preview.executable` in `project.json`. The project's build handler can use that
+dedicated executable name to choose its scene and payload. The `preview` section also accepts an optional
+`preset`, launch `arguments` and `seed_files` (filename to project-relative fixture path, copied into each
+run's directory). Landgrab configures the preview `env` to set `LANDGRAB_BROKER_PREVIEW=1`, `LANDGRAB_TEXT_ONLY=1`,
+`LANDGRAB_VRAM_POOL=0` and `LANDGRAB_BROKER_PREVIEW_DATA` to that run's directory.
+Landgrab's `CoopAdventurePreview.exe` uses the co-op scene, omits bundled model weights and uses the
+cached rarity-pack journey for Continue when configured. Each preview saves to its own copy.
+
+Use Pipeline's `script eval` to inspect and modify runtime state and `runtime simulate_pointer` or
+`runtime simulate_key` for input. A standalone capture shows the current player resolution. Use Main's
+UI Audit for the full audit and its layout checks. Saved scene, asset or structural code changes need a
+fresh build, and a cached build always represents the Main files used when it was built.
+
 ### Runs, ports and start-up
 
 - `player_start` refuses to launch unless at least 2 GiB of RAM is free.

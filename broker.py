@@ -24,6 +24,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 import worktree_sync
 import activity
+import capture_view
 import editor_holder
 import lease
 import presence
@@ -173,25 +174,31 @@ async def editor_turn(path, leased=True, tool="a tool", worktree=None):
                         lock.seek(0)
                         try:
                             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-                            break
                         except OSError:
                             pass
+                        else:
+                            holder = lease.blocking_lease() if leased else None
+                            if holder is None:
+                                break
+                            lock.seek(0)
+                            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
                     await asyncio.sleep(0.1 if holder is None else 0.5)
         except TimeoutError as error:
             if holder is not None:
                 raise RuntimeError(f"Main editor is leased by {lease.describe(holder)}. Retry after that, or ask the "
-                                   "user (the dashboard's Free the editor button ends a lease).") from error
+                                   "user (the dashboard's Free the editor button ends a lease). For standalone UI work, use preview_start.") from error
             busy = editor_holder.current(route_name)
             who = editor_holder.describe(busy) if busy else "another chat's call is running"
             raise RuntimeError(f"The main editor is still busy after 30 seconds: {who}. {NO_BYPASS}") from error
         editor_holder.claim(route_name, worktree or "?", tool)
         if leased:
             lease.touch()  # the holder is using its lease, so it doesn't lapse as idle (lease.py)
+        completion = {"captured": False}
         try:
-            yield
+            yield completion
         finally:
             if leased:
-                lease.touch()
+                lease.touch(captured=completion["captured"])
             editor_holder.release(route_name)
             lock.seek(0)
             msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
@@ -245,7 +252,9 @@ def dashboard_status():
     except Exception:  # noqa: BLE001 - status is best effort
         build = None
     return {"editor": {"lease": lease.describe(held) if held else None, "build": build or "compiles (or unknown)"},
-            "worktrees": worktrees_out}
+            "worktrees": worktrees_out,
+            "preview": ("Use preview_start for an independent UI run while Main is leased." if held and PROJECT.get("preview")
+                        else None)}
 
 
 def state_tools():
@@ -297,8 +306,12 @@ def ui_tools():
              live_reload_tool.RELOAD_SCHEMA),
         tool("ui_revert", "Undo every live stylesheet override and C# reload in Main Unity (back to the main project's files).",
              live_reload_tool.REVERT_SCHEMA),
-        tool("ui_capture", "Capture Main Unity's running game (HUD and board) without reloading anything.",
-             live_reload_tool.CAPTURE_SCHEMA),
+        tool("ui_capture", "Capture Main Unity's running game. A successful capture leaves a short idle grace period "
+             "on this session's lease. Pass release_editor=true for the final capture.",
+             {**live_reload_tool.CAPTURE_SCHEMA, "properties": {
+                 **live_reload_tool.CAPTURE_SCHEMA["properties"],
+                 "release_editor": {"type": "boolean"},
+             }}),
     ]
 
 
@@ -316,7 +329,7 @@ async def thread_holding_lock(function, *args):
 
 async def call_ui_tool(name, arguments, root, route_name):
     """Runs under the main editor's lock so it never interleaves with another session's editor calls."""
-    async with editor_turn(MAIN_EDITOR_LOCK):
+    async with editor_turn(MAIN_EDITOR_LOCK, tool=name, worktree=root) as completion:
         load_route(live_reload_tool.main_worktree())
         if name == "ui_live_reload":
             summary, image = await thread_holding_lock(
@@ -331,6 +344,9 @@ async def call_ui_tool(name, arguments, root, route_name):
                 live_reload_tool.capture_only, route_name,
                 arguments.get("width", 1280), arguments.get("height", 720),
                 arguments.get("view", "fit"), arguments.get("region"), arguments.get("element"))
+        completion["captured"] = bool(summary.get("capture"))
+        if name == "ui_capture" and completion["captured"] and arguments.get("release_editor"):
+            summary["editor_lease_released"] = lease.release()
     return with_compile_note(live_reload_tool.as_content(types, summary, image))
 
 
@@ -345,10 +361,12 @@ def lease_tools():
              "in between. Call again to renew. Each grant lasts 1-20 minutes (default 5); 30 minutes in a row at most. "
              "Other chats wait, then get told who holds it and until when. Release it with editor_release as soon as "
              "you are done. The lease ends by itself when it runs out, when this chat closes, or when this chat makes no "
-             f"editor call for {lease.IDLE_SECONDS / 60:g} minutes.",
+             f"editor call for {lease.IDLE_SECONDS / 60:g} minutes, or {lease.CAPTURE_IDLE_SECONDS:g} seconds after a capture.",
              {"type": "object", "properties": {
                  "minutes": {"type": "number", "minimum": 1, "maximum": lease.MAX_GRANT_MINUTES},
                  "reason": {"type": "string", "description": "What you are doing, shown to other chats and the user."},
+                 "standalone_ok": {"type": "boolean", "description": "If another session owns the editor, start or "
+                                   "queue an isolated preview instead. Check leased before calling editor tools."},
              }, "required": ["reason"], "additionalProperties": False}),
         tool("editor_release", "End this chat's Main Unity lease so other chats can use the editor."),
     ]
@@ -441,6 +459,12 @@ def player_tools():
     names = sorted(players.presets())
     preset_note = f" Presets: {', '.join(names)}." if names else ""
     return [
+        tool("preview_start",
+             "For UI iteration, especially while another chat owns the editor: launch a separate model-free "
+             "development player from the shared preview cache. If no cached build exists, queues one build "
+             "for all sessions and returns build_id. Retry after build_status succeeds. Set refresh=true to queue "
+             "a new build from Main. Pass the returned run_id to player_command for runtime edits and simulation.",
+             {"type": "object", "properties": {"refresh": {"type": "boolean"}}, "additionalProperties": False}),
         tool("player_start",
              "Launch a built development player and connect to its Unity Pipeline server (docs/players.md). Needs a "
              "development build made with Pipeline's 'Enable in Development & Profiled Builds' on. Returns a run_id for "
@@ -451,22 +475,42 @@ def player_tools():
              "simulate_pointer' (x, y from the bottom-left), 'runtime simulate_key', 'script eval' (code), 'runtime quit', "
              "or the project's own [CliGroupCommand] commands ('pipeline commands' lists them). Returns Pipeline's reply.",
              players.COMMAND_SCHEMA),
+        tool("player_capture", "Capture a standalone player's current window in-game without taking the editor lease.",
+             {"type": "object", "properties": {
+                 "run_id": {"type": "string"},
+                 "view": capture_view.SCHEMA_PROPERTIES["view"],
+                 "region": capture_view.SCHEMA_PROPERTIES["region"],
+             }, "required": ["run_id"], "additionalProperties": False}),
         tool("player_list", "List players started through the broker (running ones, or include_stopped).", players.LIST_SCHEMA),
         tool("player_log", "The last lines of a player's log file.", players.LOG_SCHEMA),
         tool("player_stop", "Quit a player (Pipeline 'runtime quit'; ended after 10 s if it doesn't go).", players.RUN_SCHEMA),
     ]
 
 
-PLAYER_TOOLS = {"player_start", "player_command", "player_list", "player_log", "player_stop"}
+PLAYER_TOOLS = {"preview_start", "player_start", "player_command", "player_list", "player_log", "player_stop", "player_capture"}
 
 
 async def call_player_tool(name, arguments, root):
+    if name == "preview_start":
+        who = presence.client_label((presence.current() or {}).get("client"))
+        requester = f"{who} in {Path(root).name}"
+        build = await asyncio.to_thread(builds.preview, requester, arguments.get("refresh", False))
+        if build["state"] != "ready":
+            return build
+        spec = PROJECT["preview"]
+        run = await asyncio.to_thread(players.start, build["output"], preset=spec.get("preset"),
+                                      arguments=spec.get("arguments", ()), started_by=requester, worktree=root, preview=True)
+        return {**build, **run, "source": "Cached main-checkout build. Saved edits require a compatible runtime "
+                                         "command or a refreshed build."}
     if name == "player_start":
         who = presence.client_label((presence.current() or {}).get("client"))
-        return await asyncio.to_thread(players.start, started_by=f"{who} in {Path(root).name}", **arguments)
+        return await asyncio.to_thread(players.start, started_by=f"{who} in {Path(root).name}", worktree=root, **arguments)
     if name == "player_command":
         return await asyncio.to_thread(players.command, arguments["command"], arguments.get("parameters"),
                                        arguments.get("run_id"), arguments.get("timeout", 60))
+    if name == "player_capture":
+        summary, image = await asyncio.to_thread(players.capture, **arguments)
+        return live_reload_tool.as_content(types, summary, image)
     if name == "player_list":
         return await asyncio.to_thread(players.listing, arguments.get("include_stopped", False))
     if name == "player_log":
@@ -534,12 +578,19 @@ def with_compile_note(result):
     return result
 
 
-def call_lease_tool(name, arguments, root, route_name):
+async def call_lease_tool(name, arguments, root, route_name):
     if name == "editor_release":
-        return {"released": lease.release()}
+        return {"released": await asyncio.to_thread(lease.release)}
     who = presence.client_label((presence.current() or {}).get("client"))
     holder = f"{who} in {Path(root).name} (broker {os.getpid()})"
-    granted = lease.acquire(holder, root, arguments.get("reason", ""), arguments.get("minutes", 5))
+    if arguments.get("standalone_ok") and PROJECT.get("preview"):
+        active = editor_holder.current("main")
+        if lease.blocking_lease() or (active and active.get("pid") != os.getpid()):
+            preview = await call_player_tool("preview_start", {}, root)
+            return {"leased": False, "target": "standalone", **preview}
+    async with editor_turn(MAIN_EDITOR_LOCK, tool=name, worktree=root):
+        granted = await asyncio.to_thread(lease.acquire, holder, root, arguments.get("reason", ""),
+                                          arguments.get("minutes", 5))
     return {"leased": True, "holder": granted["holder"], "expires": time.strftime("%H:%M:%S", time.localtime(granted["expires"])),
             "note": "Release with editor_release when done."}
 
@@ -591,7 +642,7 @@ def create_source_server(root, route):
             result = await call_ui_tool(name, arguments, root, route["name"])
             return await asyncio.to_thread(with_drift_note, result, root)
         if name in LEASE_TOOLS:
-            return await asyncio.to_thread(call_lease_tool, name, arguments, root, route["name"])
+            return await call_lease_tool(name, arguments, root, route["name"])
         if name == "editor_compile_status":
             return await asyncio.to_thread(compile_report)
         if name == "commit_paths":
@@ -649,6 +700,8 @@ def create_player_server(root, route):
         note_client(server)
         return [
             *state_tools(),
+            *build_tools(),
+            *player_tools(),
             tool("worktree_target", "Show the exact worktree this agent is bound to and system memory."),
             tool("bot_start", f"Launch {PLAYER.get('description', 'the configured player')} from this worktree's existing build."),
             tool("bot_status", "Read this worktree's latest match logs and run identity."),
@@ -673,6 +726,10 @@ def create_player_server(root, route):
             return await asyncio.to_thread(dashboard_status)
         if name == "worktree_capabilities":
             return capabilities(root, route)
+        if name in BUILD_TOOLS:
+            return await call_build_tool(name, arguments, root)
+        if name in PLAYER_TOOLS:
+            return await call_player_tool(name, arguments, root)
         if name == "preview_patch":
             async with editor_turn(runs / "preview-patch.lock", leased=False):
                 return await asyncio.to_thread(apply_preview_patch, root, runs, **arguments)
@@ -820,7 +877,7 @@ def create_editor_server(upstream, root, route):
         if name in UI_TOOLS:
             return await call_ui_tool(name, arguments, root, route["name"])
         if name in LEASE_TOOLS:
-            return await asyncio.to_thread(call_lease_tool, name, arguments, root, route["name"])
+            return await call_lease_tool(name, arguments, root, route["name"])
         if name == "editor_compile_status":
             return await asyncio.to_thread(compile_report)
         if name == "commit_paths":
@@ -836,7 +893,7 @@ def create_editor_server(upstream, root, route):
         if blocking is not None and lease.seconds_left(blocking) > 30:
             # Refuse before waiting for Unity MCP to start (~18 s on a chat's first editor call).
             raise RuntimeError(f"Main editor is leased by {lease.describe(blocking)}. Retry after that, or ask the "
-                               "user (the dashboard's Free the editor button ends a lease).")
+                               "user (the dashboard's Free the editor button ends a lease). For standalone UI work, use preview_start.")
         session = await upstream.session()
         async with editor_turn(lock_path, tool=name, worktree=root):
             check_development_branch(route)

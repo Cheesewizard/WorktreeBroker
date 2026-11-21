@@ -29,15 +29,7 @@ def adapters():
 
 
 def matched_adapters(usage):
-    by_hardware = defaultdict(list)
-    for adapter in adapters():
-        by_hardware[adapter["hardware"]].append(adapter)
-    result = []
-    for group in by_hardware.values():
-        active = [adapter for adapter in group if adapter["luid"] in usage]
-        for adapter in active or group[:1]:
-            result.append(dict(adapter, usage=usage.get(adapter["luid"])))
-    return result
+    return [dict(adapter, usage=usage.get(adapter["luid"])) for adapter in adapters()]
 
 
 def system_counters():
@@ -98,16 +90,16 @@ def gpu_memory():
                 _, value = pdh.GetFormattedCounterValue(counter, pdh.PDH_FMT_LARGE)
             except pdh.error:
                 continue
-            counts = totals.setdefault(key, {"Dedicated Usage": 0, "Shared Usage": 0})
-            counts[field] += value
+            counts = totals.setdefault(key, {})
+            counts[field] = counts.get(field, 0) + value
         adapters_usage, by_pid, by_pid_adapter = {}, {}, {}
         for key, value in totals.items():
             if key[0] == "process":
                 _, pid, adapter = key
                 by_pid_adapter[pid, adapter] = value
-                summed = by_pid.setdefault(pid, {"Dedicated Usage": 0, "Shared Usage": 0})
-                for field in summed:
-                    summed[field] += value[field]
+                summed = by_pid.setdefault(pid, {})
+                for field, amount in value.items():
+                    summed[field] = summed.get(field, 0) + amount
             else:
                 adapters_usage[key[1]] = value
         return adapters_usage, by_pid, by_pid_adapter
@@ -117,13 +109,6 @@ def gpu_memory():
         pdh.CloseQuery(query)
 
 
-# Who holds memory on each GPU. A process is listed when it holds at least GPU_USER_MIB on the card, or has at least
-# SPILL_MIB of its GPU memory in shared (system) memory. On a discrete card, shared usage is memory the GPU reads over
-# PCIe from system RAM: a few hundred MiB per app is normal staging, but a model whose weights or buffers did not fit in
-# VRAM shows up here as gigabytes, and runs several times slower (2026-11-17: a VoxCPM2 server held 1.1 GiB dedicated
-# and 2.9 GiB shared on an 8 GiB RX 7700S).
-GPU_USER_MIB = 128
-SPILL_MIB = 512
 GPU_USERS_SHOWN = 6
 MODEL_SUFFIXES = (".gguf", ".safetensors", ".onnx", ".bin", ".pt", ".pth", ".ckpt", ".engine", ".plan")
 _labels = {}
@@ -198,15 +183,19 @@ def gpu_users(by_pid_adapter, table, label=None):
     label = label or _label
     users = defaultdict(list)
     for (pid, adapter), usage in by_pid_adapter.items():
-        dedicated, shared = usage.get("Dedicated Usage", 0), usage.get("Shared Usage", 0)
-        if dedicated < GPU_USER_MIB * MIB and shared < SPILL_MIB * MIB:
+        dedicated, shared = usage.get("Dedicated Usage"), usage.get("Shared Usage")
+        if (dedicated or 0) <= 0 and (shared or 0) <= 0:
             continue
         info = table.get(pid) or {}
         users[adapter].append({"pid": pid, "name": info.get("name") or f"pid {pid}",
-                               "label": label(pid, info.get("created")) if info else "",
+                               "label": "",
                                "dedicated": dedicated, "shared": shared})
     for listed in users.values():
-        listed.sort(key=lambda item: -(item["dedicated"] + item["shared"]))
+        listed.sort(key=lambda item: -((item["dedicated"] or 0) + (item["shared"] or 0)))
+        for user in listed[:GPU_USERS_SHOWN]:
+            info = table.get(user["pid"])
+            if info:
+                user["label"] = label(user["pid"], info.get("created"))
     return dict(users)
 
 
@@ -404,7 +393,8 @@ def sample(rows):
             cpu_groups[info["name"]] += cpu.get(pid, 0.0)
 
     def dedicated(pids):
-        values = [gpu_by_pid[pid]["Dedicated Usage"] for pid in pids if pid in gpu_by_pid]
+        values = [gpu_by_pid[pid]["Dedicated Usage"] for pid in pids
+                  if gpu_by_pid.get(pid, {}).get("Dedicated Usage") is not None]
         return sum(values) if values else None
 
     targets, claimed = [], set()
@@ -543,12 +533,6 @@ def describe(sample):
         for group in helpers)) if helpers else ""
 
     out["gpus"] = [describe_gpu(adapter) for adapter in sample.get("gpus", [])]
-    for adapter, words in zip(sample.get("gpus", []), out["gpus"]):
-        if words["spilled"]:
-            short = adapter["name"].replace("AMD Radeon(TM) ", "Radeon ")
-            out["banners"].append(("warn", (
-                f"GPU memory spill on {short}: {words['spill_summary']} in system RAM, which the GPU reads over PCIe, "
-                "so those models run slower. Free VRAM (close an editor, player or another model) and restart them.")))
 
     free_ram = available / gib
     if free_ram < 2.0:
@@ -562,31 +546,19 @@ def describe(sample):
     return out
 
 
-def integrated(adapter):
-    """An integrated GPU has a token dedicated carve-out and really uses shared memory."""
-    return adapter["dedicated_max"] < 2 * GIB
-
-
 def describe_gpu(adapter):
-    """One GPU card's model list and spill (pure: tested). {"users": [(text, spilled)], "spilled": bytes,
-    "spill_summary", "spill_line"}. Spill only counts on a discrete card: an integrated GPU's memory is all shared."""
-    gib, discrete = GIB, not integrated(adapter)
-    users, spilled, spillers = [], 0, []
+    """Report measured counters without inferring residency, eviction or memory architecture."""
+    users = []
     listed = adapter.get("users") or []
     for user in listed[:GPU_USERS_SHOWN]:
         name = user["name"].removesuffix(".exe")
         what = f"{name} · {user['label']}" if user["label"] else name
-        over = discrete and user["shared"] >= SPILL_MIB * MIB
-        if over:
-            spilled += user["shared"]
-            spillers.append(f"{user['label'] or name} has {user['shared'] / gib:.1f} GiB")
-        held = user["dedicated"] if discrete else user["dedicated"] + user["shared"]
-        text = f"{what}  {held / gib:.2f} GiB"
-        if over:
-            text += f"  +{user['shared'] / gib:.1f} GiB spilled to RAM"
-        users.append((text, over))
+        dedicated = f"{user['dedicated'] / MIB:,.1f} MiB" if user["dedicated"] is not None else "unavailable"
+        shared = f"{user['shared'] / MIB:,.1f} MiB" if user["shared"] is not None else "unavailable"
+        users.append(f"{what}\n  {dedicated} dedicated · {shared} shared")
     if len(listed) > GPU_USERS_SHOWN:
-        users.append((f"+{len(listed) - GPU_USERS_SHOWN} more", False))
-    return {"users": users, "spilled": spilled, "spill_summary": "; ".join(spillers),
-            "spill_line": (f"Spilled to system RAM  {spilled / gib:.1f} GiB" if spilled else
-                           "No spill to system RAM" if discrete else "")}
+        users.append(f"+{len(listed) - GPU_USERS_SHOWN} more processes")
+    return {"users": users, "memory_note": (
+        "Model residency / spill: unverified.\n"
+        "Shared memory is system RAM accessible to this GPU; it does not prove eviction.\n"
+        "Process figures can count the same allocation more than once; do not add them together.")}

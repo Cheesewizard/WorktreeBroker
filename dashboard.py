@@ -263,7 +263,7 @@ class Dashboard:
         machine.grid(row=1, column=1, sticky="nsew")
         self.machine_warning = ttk.Label(machine, text="", style="Error.TLabel", wraplength=ui.px(360), justify="left")
         self.overview_meters = {}
-        for key in ("cpu", "ram", "commit", "gpu0", "gpu1"):
+        for key in ("cpu", "ram", "commit"):
             row = ttk.Frame(machine, style="Card.TFrame")
             label = ttk.Label(row, text="", style="CardMuted.TLabel")
             label.pack(anchor="w")
@@ -891,7 +891,7 @@ class Dashboard:
         top.pack(fill="x")
         top.columnconfigure((0, 1, 2, 3), weight=1, uniform="machine")
         self.machine_cards, self.gpu_users = {}, {}
-        for column, (key, title) in enumerate((("cpu", "CPU"), ("memory", "Memory"), ("gpu0", "GPU"), ("gpu1", "GPU"))):
+        for column, (key, title) in enumerate((("cpu", "CPU"), ("memory", "Memory"))):
             card = ui.Card(top, title)
             card.grid(row=0, column=column, sticky="nsew", padx=(0 if column == 0 else 12, 0))
             fields = []
@@ -904,17 +904,6 @@ class Dashboard:
                 meter = ui.Meter(card, height=10)
                 meter.pack(fill="x", pady=(ui.px(3), ui.px(12)))
                 fields.append((label, meter))
-            if key.startswith("gpu"):
-                # Who holds memory on this card (the model each process runs) and how much of it spilled to RAM.
-                spill = ttk.Label(card, text="", style="CardMuted.TLabel", justify="left")
-                spill.pack(anchor="w", fill="x")
-                users = ttk.Label(card, text="", style="Value.TLabel", justify="left")
-                users.pack(anchor="w", fill="x", pady=(ui.px(6), 0))
-                spilled = ttk.Label(card, text="", style="CardWarn.TLabel", justify="left")
-                for label in (spill, users, spilled):
-                    label.bind("<Configure>", lambda event, label=label: label.configure(
-                        wraplength=max(ui.px(120), event.width)))
-                self.gpu_users[key] = (spill, users, spilled)
             self.machine_cards[key] = (card, fields)
         self.capacity = ttk.Label(page, text="", style="TLabel", font=(self.fonts["ui"], 11, "bold"),
                                   wraplength=ui.px(900), justify="left")
@@ -943,6 +932,31 @@ class Dashboard:
         for key in self.performance_titles:
             self.performance_table.heading(key, command=lambda column=key: self.sort_performance(column))
         self.show_performance_arrows()
+
+    def build_gpu_card(self, index):
+        key = f"gpu{index}"
+        position = index + 2
+        card = ui.Card(self.machine_top, "GPU")
+        card.grid(row=position // 4, column=position % 4, sticky="nsew",
+                  padx=(0 if position % 4 == 0 else 12, 0), pady=(12 if position >= 4 else 0, 0))
+        fields = []
+        for _ in range(2):
+            label = ttk.Label(card, text="—", style="CardMuted.TLabel", justify="left")
+            label.pack(anchor="w", fill="x")
+            label.bind("<Configure>", lambda event, label=label: label.configure(
+                wraplength=max(ui.px(120), event.width)))
+            meter = ui.Meter(card, height=10)
+            meter.pack(fill="x", pady=(ui.px(3), ui.px(12)))
+            fields.append((label, meter))
+        note = ttk.Label(card, text="", style="CardMuted.TLabel", justify="left")
+        note.pack(anchor="w", fill="x")
+        users = ttk.Label(card, text="", style="Value.TLabel", justify="left")
+        users.pack(anchor="w", fill="x", pady=(ui.px(6), 0))
+        for label in (note, users):
+            label.bind("<Configure>", lambda event, label=label: label.configure(
+                wraplength=max(ui.px(120), event.width)))
+        self.gpu_users[key] = (note, users)
+        self.machine_cards[key] = (card, fields)
 
     def poll_performance(self):
         if self.performance_future is not None or self.page not in {"overview", "machine"}:
@@ -979,22 +993,24 @@ class Dashboard:
                     else "CPU  measuring…")
         meters = [("cpu", cpu_text, (cpu or 0) / 100, None), ("ram", ram_text, used / max(1, total), ram_colour),
                   ("commit", commit_text, commit_fraction, None)]
-        for index, adapter in enumerate(sample["gpus"][:2]):
+        for index, adapter in enumerate(sample["gpus"]):
             usage = adapter["usage"] or {}
-            # An integrated GPU has a token dedicated carve-out and really uses shared memory: show that instead.
-            integrated = adapter["dedicated_max"] < 2 * GIB
-            field, capacity_bytes = (("Shared Usage", adapter["shared_max"]) if integrated
-                                     else ("Dedicated Usage", adapter["dedicated_max"]))
-            value = usage.get(field) or 0
             name = adapter["name"].replace("AMD Radeon(TM) ", "Radeon ")
-            spilled = words["gpus"][index]["spilled"]
-            text = (f"{name}  ·  {value / GIB:.1f} of {capacity_bytes / GIB:.1f} GiB "
-                    f"{'shared' if integrated else 'dedicated'}")
-            if spilled:
-                text += f"  ·  {spilled / GIB:.1f} GiB spilled to RAM"
-            meters.append((f"gpu{index}", text, value / max(1, capacity_bytes), ui.WARN if spilled else None))
+            for field, title, capacity in (("Dedicated Usage", "dedicated", "dedicated_max"),
+                                           ("Shared Usage", "shared", "shared_max")):
+                value, capacity_bytes = usage.get(field), adapter[capacity]
+                reading = f"{value / GIB:.2f}" if value is not None else "unavailable"
+                text = f"{name} · {reading} of {capacity_bytes / GIB:.2f} GiB {title}"
+                meters.append((f"gpu{index}_{title}", text, (value or 0) / max(1, capacity_bytes), None))
         shown = set()
         for key, text, fraction, colour in meters:
+            if key not in self.overview_meters:
+                row = ttk.Frame(self.room_line.master, style="Card.TFrame")
+                label = ttk.Label(row, text="", style="CardMuted.TLabel", justify="left", wraplength=ui.px(360))
+                label.pack(anchor="w")
+                meter = ui.Meter(row, height=8)
+                meter.pack(fill="x", pady=(ui.px(3), ui.px(10)))
+                self.overview_meters[key] = (row, label, meter)
             row, label, meter = self.overview_meters[key]
             label.configure(text=text)
             meter.set(fraction, colour)
@@ -1042,7 +1058,9 @@ class Dashboard:
         memory_fields[2][1].set(words["page_file_fraction"], levels[words["page_file_level"]])
         memory_fields[3][0].configure(text=words["disk"])
         memory_fields[3][1].set(words["disk_fraction"], levels[words["disk_level"]])
-        for index in range(2):
+        for index in range(max(len(sample["gpus"]), len(self.gpu_users))):
+            if f"gpu{index}" not in self.machine_cards:
+                self.build_gpu_card(index)
             card, fields = self.machine_cards[f"gpu{index}"]
             if index >= len(sample["gpus"]):
                 card.outer.grid_remove()
@@ -1058,17 +1076,10 @@ class Dashboard:
                                 else f"{title}  —")
                 meter.set((value or 0) / max(1, capacity_bytes))
             gpu_words = words["gpus"][index]
-            spill, users, spilled = self.gpu_users[f"gpu{index}"]
-            spill.configure(text=gpu_words["spill_line"],
-                            style="CardWarn.TLabel" if gpu_words["spilled"] else "CardMuted.TLabel")
-            fits = [text for text, over in gpu_words["users"] if not over]
-            overs = [text for text, over in gpu_words["users"] if over]
-            users.configure(text=chr(10).join(fits) if fits or overs else "Nothing big on this card")
-            spilled.configure(text=chr(10).join(overs))
-            if overs and not spilled.winfo_ismapped():
-                spilled.pack(anchor="w", fill="x", pady=(ui.px(4), 0))
-            elif not overs:
-                spilled.pack_forget()
+            card.outer.grid()
+            note, users = self.gpu_users[f"gpu{index}"]
+            note.configure(text=gpu_words["memory_note"])
+            users.configure(text=chr(10).join(gpu_words["users"]) or "No process memory counters available")
         if banners:
             fg, bg = ui.STATES[worst]
             self.machine_banner.configure(text="\n".join(message for _, message in banners),

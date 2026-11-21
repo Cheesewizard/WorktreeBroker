@@ -11,7 +11,8 @@ makes several calls, and another chat could run between them. A lease reserves t
 - It always ends: the deadline is the point. A chat stuck polling a dead capture loses the editor when its lease runs out.
 - It also lapses when the holder stops using the editor: no editor call from it for `lease_idle_minutes` (project.json,
   default 5) and none running. Chats often finish early and never call editor_release, which would keep other chats
-  waiting for the full grant.
+  waiting for the full grant. After a successful capture the idle grace is at most 30 seconds; a new editor call
+  restores the normal idle limit.
 
 State: `.runs/main/lease.json` ({holder_pid, holder, worktree, reason, first_granted, granted, expires, last_used}), guarded by a
 file lock so two brokers never both take it.
@@ -31,6 +32,7 @@ MAX_GRANT_MINUTES = 20
 MAX_CHAIN_MINUTES = 30
 COOLDOWN_SECONDS = 60
 IDLE_SECONDS = float(PROJECT.get("lease_idle_minutes", 5)) * 60
+CAPTURE_IDLE_SECONDS = min(IDLE_SECONDS, 30)
 
 
 def _pid_alive(pid):
@@ -43,9 +45,9 @@ def _pid_alive(pid):
 
 
 @contextmanager
-def _guarded():
-    GUARD.parent.mkdir(parents=True, exist_ok=True)
-    with GUARD.open("a+b") as handle:
+def locked_file(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as handle:
         deadline = time.monotonic() + 5
         while True:
             handle.seek(0)
@@ -54,7 +56,7 @@ def _guarded():
                 break
             except OSError:
                 if time.monotonic() > deadline:
-                    raise RuntimeError("The lease file is locked by another broker; try again") from None
+                    raise RuntimeError(f"{path.name} is locked by another broker; try again") from None
                 time.sleep(0.05)
         try:
             yield
@@ -94,6 +96,10 @@ def idle_seconds(lease, now=None):
     return now - lease.get("last_used", lease.get("granted", now))
 
 
+def _idle_limit(lease):
+    return CAPTURE_IDLE_SECONDS if lease.get("last_call_captured") else IDLE_SECONDS
+
+
 def seconds_left(lease, now=None):
     """The longest this lease can still block others: until it expires, or lapses as idle, whichever comes first. While
     the holder has a call running it can't lapse, so only the expiry counts."""
@@ -101,7 +107,7 @@ def seconds_left(lease, now=None):
     until_expiry = lease.get("expires", now) - now
     if _holder_busy(lease.get("holder_pid")):
         return until_expiry
-    return min(until_expiry, IDLE_SECONDS - idle_seconds(lease, now))
+    return min(until_expiry, _idle_limit(lease) - idle_seconds(lease, now))
 
 
 def current(now=None):
@@ -110,20 +116,21 @@ def current(now=None):
     lease = _read()
     if not lease or lease.get("expires", 0) <= now or not _pid_alive(lease.get("holder_pid", -1)):
         return None
-    if idle_seconds(lease, now) > IDLE_SECONDS and not _holder_busy(lease["holder_pid"]):
+    if idle_seconds(lease, now) >= _idle_limit(lease) and not _holder_busy(lease["holder_pid"]):
         return None
     return lease
 
 
-def touch(pid=None, now=None):
+def touch(pid=None, now=None, captured=False):
     """Note that the holder used the editor (start and end of each of its editor calls). No-op for anyone else."""
     pid = os.getpid() if pid is None else pid
     now = time.time() if now is None else now
     try:
-        with _guarded():
+        with locked_file(GUARD):
             lease = _read()
             if lease and lease.get("holder_pid") == pid and lease.get("expires", 0) > now:
                 lease["last_used"] = now
+                lease["last_call_captured"] = bool(captured)
                 _write(lease)
     except Exception:  # noqa: BLE001 - bookkeeping must never fail an editor call
         pass
@@ -133,7 +140,7 @@ def describe(lease, now=None):
     now = time.time() if now is None else now
     left = max(0, int(lease["expires"] - now))
     until = time.strftime("%H:%M", time.localtime(lease["expires"]))
-    idle_left = max(0, int(IDLE_SECONDS - idle_seconds(lease, now)))
+    idle_left = max(0, int(_idle_limit(lease) - idle_seconds(lease, now)))
     return (f"{lease['holder']} ({lease['reason']}), until {until}, {left // 60} min {left % 60} s left"
             f" (ends sooner if it makes no editor call for {idle_left // 60} min {idle_left % 60} s)")
 
@@ -143,7 +150,7 @@ def acquire(holder, worktree, reason, minutes, pid=None, now=None):
     pid = os.getpid() if pid is None else pid
     now = time.time() if now is None else now
     minutes = max(1.0, min(float(minutes), MAX_GRANT_MINUTES))
-    with _guarded():
+    with locked_file(GUARD):
         lease = current(now)
         if lease and lease["holder_pid"] != pid:
             raise RuntimeError(f"Main editor is leased by {describe(lease, now)}. Wait or ask the user.")
@@ -163,7 +170,7 @@ def acquire(holder, worktree, reason, minutes, pid=None, now=None):
 def release(pid=None, force=False):
     """Drop the lease if this process holds it (or any lease with force, for the dashboard). True if one was dropped."""
     pid = os.getpid() if pid is None else pid
-    with _guarded():
+    with locked_file(GUARD):
         lease = _read()
         if lease and (force or lease.get("holder_pid") == pid):
             _write(None)

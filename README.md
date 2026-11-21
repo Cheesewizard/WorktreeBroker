@@ -24,7 +24,8 @@ import worker, and a fresh worktree's first import is slow, so a few editors can
   which costs far fewer tokens than a full image.
 - **An editor lease for multi-step work.** Each editor call takes a lock. `editor_lease` holds the editor for a sequence
   (enter Play mode, step frames, capture, exit), so another chat's call can't land halfway through. It runs out on its own
-  when idle.
+  when idle. After a successful capture there is a 30-second idle grace period, or pass `release_editor: true` to
+  `ui_capture` to release immediately after the last shot.
 - **Verify and compile checks without a second editor.** `verify` runs your configured checks (for example a compile of
   every assembly against Unity's DLLs, or `dotnet test`) on a worktree, two at a time across the machine, and returns
   parsed errors. `editor_compile_status` reports the main editor's last compile and names the broken files. You supply the
@@ -39,6 +40,8 @@ import worker, and a fresh worktree's first import is slow, so a few editors can
   uncommitted work. `worktree_update` does a safe merge or refuses.
 - **Queued player builds.** `build_player` queues a player build in the main editor. Each request is its own file, so two
   chats can't overwrite each other's, and the editor builds them one at a time while it is idle. See [Player builds](docs/builds.md).
+- **Parallel UI previews.** `preview_start` reuses a cached development build, with a separate process per run.
+  It queues one shared build on a cache miss. Use `player_command` and `player_capture` without taking an editor lease.
 - **Driving running players.** `player_start` launches a development build and `player_command` runs Unity Pipeline
   commands inside it, including the project's own. A player can keep running after the chat that started it closes. See [Players](docs/players.md).
 - **The dashboard.** A Tk window shows every worktree, which chat is running or waiting for you, who holds the editor,

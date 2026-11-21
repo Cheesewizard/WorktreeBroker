@@ -14,6 +14,7 @@ from hashlib import sha256
 import json
 import msvcrt
 import os
+import shutil
 import socket
 import subprocess
 import time
@@ -25,6 +26,7 @@ from uuid import uuid4
 import psutil
 
 import broker_state
+import capture_view
 
 DESCRIPTOR = ".unity-pipeline-runtime-port"
 RUNS = broker_state.RUNS / "players"
@@ -61,7 +63,7 @@ def _memory_check():
         raise RuntimeError(f"Free at least 2 GiB of RAM before launching a player (available: {memory.available // 2**20} MiB)")
 
 
-def start(executable, preset=None, arguments=(), started_by=""):
+def start(executable, preset=None, arguments=(), started_by="", worktree=None, preview=False):
     """Launch a built player and wait for its Pipeline server. Returns the run record (without the token)."""
     exe = Path(executable)
     if not exe.is_absolute():
@@ -80,6 +82,14 @@ def start(executable, preset=None, arguments=(), started_by=""):
     command = [str(exe), "-logFile", str(log), *(broker_state.fill(part, **values) for part in spec.get("arguments", [])),
                *arguments]
     env = {**os.environ, **{key: broker_state.fill(str(value), **values) for key, value in spec.get("env", {}).items()}}
+
+    if preview:
+        preview_spec = broker_state.PROJECT["preview"]
+        for name, source in preview_spec.get("seed_files", {}).items():
+            if not name or Path(name).name != name or name in {".", ".."}:
+                raise ValueError(f"Invalid preview seed filename: {name!r}")
+            shutil.copyfile(broker_state.REPOSITORY / source, directory / name)
+        env.update({key: broker_state.fill(str(value), **values) for key, value in preview_spec.get("env", {}).items()})
 
     # One launch per folder at a time, so this process's descriptor can't be overwritten before we read it.
     RUNS.mkdir(parents=True, exist_ok=True)
@@ -100,7 +110,8 @@ def start(executable, preset=None, arguments=(), started_by=""):
             process = _launch(command, exe.parent, env)
             info = {"run_id": run_id, "pid": process.pid, "process_started_at": psutil.Process(process.pid).create_time(),
                     "executable": str(exe), "preset": preset, "arguments": command[1:], "log": str(log),
-                    "started_by": started_by, "started": time.time(),
+                    "started_by": started_by, "started": time.time(), "preview": preview,
+                    "worktree": str(worktree) if worktree else None,
                     "outlives_broker": getattr(process, "outlives_broker", False)}
             broker_state.write_json(directory / "run.json", info)
             descriptor = _wait_for_descriptor(exe.parent / DESCRIPTOR, process, deadline)
@@ -203,9 +214,9 @@ def _load(run_id=None):
         if not path.is_file():
             raise ValueError(f"No player run {run_id}")
         return broker_state.read_json(path)
-    running = [info for info in (broker_state.read_json(path) for path in RUNS.glob("*/run.json")) if _alive(info)]
+    running = [info for info in (broker_state.read_json(path) for path in RUNS.glob("*/run.json")) if not info.get("preview") and _alive(info)]
     if not running:
-        raise RuntimeError("No running player was started through the broker. Start one with player_start.")
+        raise RuntimeError("No regular player is running. Pass run_id explicitly for a preview.")
     return max(running, key=lambda info: info.get("started", 0))
 
 
@@ -233,6 +244,24 @@ def command(command_name, parameters=None, run_id=None, timeout=60):
     return {"run_id": info["run_id"], "command": command_name, **(answer if isinstance(answer, dict) else {"result": answer})}
 
 
+def capture(run_id, view="fit", region=None):
+    shot = _run_dir(run_id) / f"capture-{uuid4().hex}.png"
+    code = f"ScreenCapture.CaptureScreenshot({json.dumps(str(shot))});"
+    reply = command("script eval", {"code": code}, run_id, timeout=15)
+    if not reply.get("success"):
+        raise RuntimeError(f"Player capture failed: {reply}")
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if shot.is_file():
+            try:
+                image, facts = capture_view.shape(shot, view, region, None)
+                return {"run_id": run_id, "capture": str(shot), **facts}, image
+            except OSError:
+                pass  # Unity writes the PNG asynchronously.
+        time.sleep(0.1)
+    raise RuntimeError(f"Player {run_id} did not finish writing its screenshot within 10 seconds.")
+
+
 def listing(include_stopped=False, limit=20):
     rows = []
     for path in sorted(RUNS.glob("*/run.json"), key=lambda item: item.stat().st_mtime, reverse=True):
@@ -240,7 +269,7 @@ def listing(include_stopped=False, limit=20):
         info["running"] = _alive(info)
         if info["running"] or include_stopped:
             rows.append({key: info.get(key) for key in ("run_id", "running", "pid", "executable", "preset", "port",
-                                                       "pipeline", "started_by", "log")})
+                                                       "pipeline", "started_by", "worktree", "preview", "log")})
         if len(rows) >= limit:
             break
     return rows
@@ -284,7 +313,7 @@ COMMAND_SCHEMA = {"type": "object", "properties": {
     "command": {"type": "string", "description": "Pipeline command, 'group name', e.g. 'runtime status', 'console get', "
                                                  "'runtime simulate_pointer', or one of the project's own commands."},
     "parameters": {"type": "object", "description": "The command's parameters by name, e.g. {\"x\": 100, \"y\": 50}."},
-    "run_id": {"type": "string", "description": "Which player (default: the newest running one)."},
+    "run_id": {"type": "string", "description": "Which player (default: the newest running non-preview player)."},
     "timeout": {"type": "number", "minimum": 1, "maximum": 120},
 }, "required": ["command"], "additionalProperties": False}
 

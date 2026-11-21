@@ -202,27 +202,97 @@ def test_model_label_reads_model_flags_config_files_and_scripts(tmp_path):
     assert performance.model_label(["x.exe", "--config", str(tmp_path / "missing.json")]) == ""
 
 
-def test_gpu_users_lists_big_holders_per_adapter_and_spillers():
+def test_gpu_users_keeps_small_shared_allocations_on_the_correct_adapter():
     table = {10: proc("audiocpp_server.exe", 1, 1), 11: proc("llama-server.exe", 1, 1), 12: proc("tiny.exe", 0.1, 0.1)}
     usage = {(10, (0, 1)): {"Dedicated Usage": 1077 * MIB, "Shared Usage": 2997 * MIB},
              (11, (0, 1)): {"Dedicated Usage": 1580 * MIB, "Shared Usage": 380 * MIB},
              (11, (0, 2)): {"Dedicated Usage": 0, "Shared Usage": 900 * MIB},
              (12, (0, 1)): {"Dedicated Usage": 20 * MIB, "Shared Usage": 30 * MIB}}
-    users = performance.gpu_users(usage, table, label=lambda pid, created: {10: "voxcpm2", 11: "model.gguf"}[pid])
-    assert [user["pid"] for user in users[(0, 1)]] == [10, 11]  # the 20 MiB process is left out
+    usage[(13, (0, 1))] = {"Dedicated Usage": 0, "Shared Usage": 1}
+    usage[(14, (0, 1))] = {"Dedicated Usage": 0, "Shared Usage": 0}
+    users = performance.gpu_users(usage, table, label=lambda pid, created: {10: "voxcpm2", 11: "model.gguf"}.get(pid, ""))
+    assert [user["pid"] for user in users[(0, 1)]] == [10, 11, 12, 13]
     assert [user["pid"] for user in users[(0, 2)]] == [11]
+    assert users[(0, 1)][-1]["shared"] == 1
 
 
-def test_shared_memory_counts_as_spill_only_on_a_discrete_card():
-    spilled = {"pid": 10, "name": "audiocpp_server.exe", "label": "voxcpm2", "dedicated": 1077 * MIB,
-               "shared": 2997 * MIB}
-    staging = {"pid": 11, "name": "llama-server.exe", "label": "model.gguf", "dedicated": 1580 * MIB,
-               "shared": 380 * MIB}
-    words = performance.describe_gpu(dict(RX, users=[spilled, staging]))
-    assert words["spilled"] == 2997 * MIB
-    assert words["users"][0][1] is True and "spilled to RAM" in words["users"][0][0]
-    assert words["users"][1] == ("llama-server · model.gguf  1.54 GiB", False)
-    assert words["spill_line"].startswith("Spilled to system RAM  2.9")
-    igpu = performance.describe_gpu(dict(IGPU, users=[dict(staging, dedicated=0, shared=900 * MIB)]))
-    assert igpu["spilled"] == 0 and igpu["spill_line"] == "" and igpu["users"][0][0].endswith("0.88 GiB")
-    assert performance.describe_gpu(dict(RX, users=[]))["spill_line"] == "No spill to system RAM"
+@pytest.mark.parametrize("adapter", [RX, IGPU, dict(RX, dedicated_max=512 * MIB),
+                                         dict(IGPU, dedicated_max=0)])
+def test_gpu_memory_reporting_does_not_guess_architecture_or_residency(adapter):
+    user = {"pid": 10, "name": "model.exe", "label": "model.gguf", "dedicated": 1077 * MIB,
+            "shared": 380 * MIB}
+    words = performance.describe_gpu(dict(adapter, users=[user]))
+    assert "1,077.0 MiB dedicated" in words["users"][0]
+    assert "380.0 MiB shared" in words["users"][0]
+    assert "unverified" in words["memory_note"]
+    assert "do not add" in words["memory_note"]
+    assert "No spill" not in str(words)
+
+
+def test_gpu_summary_does_not_derive_adapter_totals_from_the_visible_processes():
+    user = {"name": "model.exe", "label": "", "dedicated": 4 * GIB, "shared": 200 * MIB}
+    words = performance.describe_gpu(dict(RX, users=[user] * 8,
+                                          usage={"Dedicated Usage": 7 * GIB, "Shared Usage": 1600 * MIB}))
+    assert words["users"][-1] == "+2 more processes"
+    assert "unverified" in words["memory_note"]
+    assert "No spill" not in str(performance.describe_gpu(dict(RX, users=[])))
+
+
+def test_identical_physical_gpus_remain_separate_even_when_idle(monkeypatch):
+    first = dict(RX, hardware=(1, 2, 3))
+    second = dict(first, luid=(0, 9))
+    monkeypatch.setattr(performance, "adapters", lambda: [first, second])
+    usage = {(0, 1): {"Dedicated Usage": GIB, "Shared Usage": 0}}
+    matched = performance.matched_adapters(usage)
+    assert len(matched) == 2
+    assert matched[0]["usage"] == usage[(0, 1)]
+    assert matched[1]["usage"] is None
+
+
+def test_missing_process_counter_is_reported_as_unavailable():
+    usage = {(10, (0, 1)): {"Dedicated Usage": MIB}}
+    users = performance.gpu_users(usage, {})[(0, 1)]
+    words = performance.describe_gpu(dict(RX, users=users))
+    assert "unavailable shared" in words["users"][0]
+    assert "0.0 MiB shared" not in words["users"][0]
+
+
+def test_dashboard_renders_all_adapters_and_restores_cards_without_changing_focus():
+    import tkinter as tk
+    from tkinter import ttk
+    from types import SimpleNamespace
+    from dashboard import Dashboard
+    import dashboard_ui as ui
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        dashboard = Dashboard.__new__(Dashboard)
+        dashboard.fonts = ui.apply(root)
+        dashboard.performance_sort, dashboard.performance_reverse = "commit", True
+        dashboard.rail = SimpleNamespace(badge=lambda *args: None)
+        dashboard.chip_memory = ui.Pill(root, "")
+        dashboard.chip_cpu = ui.Pill(root, "")
+        dashboard.build_overview(ttk.Frame(root))
+        dashboard.build_machine(ttk.Frame(root))
+        sample = sample_like_2026_11_16()
+        sample.update(targets=[], logical_cpus=8, gpus=[
+            dict(RX, users=[], usage={"Dedicated Usage": 7 * GIB, "Shared Usage": GIB}),
+            dict(IGPU, users=[], usage={"Dedicated Usage": 0, "Shared Usage": 400 * MIB}),
+            dict(RX, name="Another card", luid=(0, 3), users=[], usage=None),
+        ])
+        dashboard.render_performance(sample)
+        assert len(dashboard.gpu_users) == 3
+        assert "1.00 of 16.00 GiB shared" in dashboard.overview_meters["gpu0_shared"][1].cget("text")
+        assert "unavailable" in dashboard.overview_meters["gpu2_dedicated"][1].cget("text")
+        assert dashboard.machine_cards["gpu2"][0].outer.grid_info()["row"] == 1
+        assert "unverified" in dashboard.gpu_users["gpu0"][0].cget("text")
+        sample["gpus"], original = [], sample["gpus"]
+        dashboard.render_performance(sample)
+        assert not dashboard.machine_cards["gpu0"][0].outer.grid_info()
+        sample["gpus"] = original
+        dashboard.render_performance(sample)
+        assert dashboard.machine_cards["gpu0"][0].outer.grid_info()["column"] == 2
+        assert root.state() == "withdrawn"
+    finally:
+        root.destroy()

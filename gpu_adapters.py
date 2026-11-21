@@ -52,7 +52,7 @@ def enumerate_adapters():
                 get_desc = method(adapter, 10, wintypes.LONG, ctypes.POINTER(AdapterDescription))
                 if get_desc(adapter, ctypes.byref(desc)) < 0:
                     raise RuntimeError("DXGI could not read a GPU description")
-                if desc.flags & 2 or not desc.vendor or not desc.dedicated_video:
+                if desc.flags & 2:
                     continue
                 adapters.append({
                     "name": desc.name,

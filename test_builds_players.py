@@ -12,6 +12,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 import builds
 import players
+import lease
 
 
 @pytest.fixture
@@ -64,6 +65,68 @@ def test_ids_cannot_escape_the_folder(queue):
     for bad in ("..", "../x", "a/b", ""):
         with pytest.raises(ValueError):
             builds.state(bad)
+
+
+def test_preview_reuses_pending_and_last_good_build(queue, monkeypatch):
+    monkeypatch.setattr(builds.broker_state, "PROJECT", {"preview": {"executable": "Preview.exe"}})
+    first = builds.preview("Chat A")
+    assert first["state"] == "queued"
+    assert builds.preview("Chat B")["build_id"] == first["build_id"]
+
+    record = queue / f"{first['build_id']}.request.json"
+    body = json.loads(record.read_text())
+    executable = Path(body["output"])
+    executable.parent.mkdir(parents=True, exist_ok=True)
+    executable.touch()
+    record.rename(queue / f"{first['build_id']}.result.json")
+    (queue / f"{first['build_id']}.result.json").write_text(json.dumps({**body, "ok": True}))
+
+    second = builds.preview("Chat B", refresh=True)
+    assert first["build_id"] != second["build_id"]
+    assert builds.preview("Chat C", refresh=True)["build_id"] == second["build_id"]
+    assert builds.preview("Chat D")["output"] == str(executable)
+
+
+def test_after_capture_lease_yields_when_idle(tmp_path, monkeypatch):
+    monkeypatch.setattr(lease, "FILE", tmp_path / "lease.json")
+    monkeypatch.setattr(lease, "GUARD", tmp_path / "lease.lock")
+    monkeypatch.setattr(lease, "_pid_alive", lambda _: True)
+    monkeypatch.setattr(lease, "_holder_busy", lambda _: False)
+    lease.acquire("Chat A", tmp_path, "capture", 5, pid=42, now=1000)
+    lease.touch(pid=42, now=1010, captured=True)
+
+    assert lease.current(now=1039)["holder_pid"] == 42
+    assert lease.current(now=1040) is None
+
+    monkeypatch.setattr(lease, "_holder_busy", lambda _: True)
+    assert lease.current(now=1040)["holder_pid"] == 42
+    lease.touch(pid=42, now=1041)
+    monkeypatch.setattr(lease, "_holder_busy", lambda _: False)
+    assert lease.current(now=1072)["holder_pid"] == 42
+    assert lease.release(pid=43) is False
+    assert lease.release(pid=42) is True
+    assert lease.current(now=1072) is None
+
+
+def test_player_capture_targets_the_requested_run(tmp_path, monkeypatch):
+    from PIL import Image
+
+    run_dir = tmp_path / "preview"
+    run_dir.mkdir()
+    monkeypatch.setattr(players, "RUNS", tmp_path)
+
+    def fake_command(command, parameters, run_id, timeout):
+        assert command == "script eval" and run_id == "preview"
+        code = parameters["code"]
+        filename = json.loads(code.removeprefix("ScreenCapture.CaptureScreenshot(").removesuffix(");"))
+        Image.new("RGB", (1280, 720)).save(filename)
+        return {"success": True}
+
+    monkeypatch.setattr(players, "command", fake_command)
+    summary, image = players.capture("preview")
+    assert summary["run_id"] == "preview"
+    assert Path(summary["capture"]).parent == run_dir
+    assert image.startswith(b"\x89PNG")
 
 
 class FakeProcess:

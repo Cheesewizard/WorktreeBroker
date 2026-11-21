@@ -76,20 +76,23 @@ then one row per Unity editor or project player on the machine (not only the wor
 (import workers, shader compilers and similar) folded in. An editor whose project isn't a worktree is marked **not a
 worktree** in amber. Every header sorts.
 
-**Models on each GPU and spill** (2026-11-17). Each GPU card lists the processes holding memory on it, biggest first
-(128 MiB or more dedicated, or 512 MiB or more shared; six at most, then "+N more"), each with what it runs: the model
+**Memory on each GPU** (2026-11-21). Each hardware adapter enumerated by DXGI has its own card, including adapters with
+zero dedicated memory and identical cards with different adapter LUIDs. Overview and Machine show dedicated and shared
+usage separately against that adapter's reported capacities. No GPU type is inferred from its memory size.
+
+Each GPU card lists processes with nonzero dedicated or shared usage, biggest first (six at most, then "+N more"),
+with both counters shown separately in MiB. Each process includes what it runs: the model
 file from `-m` / `--model` or a model-file argument (`.gguf`, `.safetensors`, `.onnx`, ...; a generic name such as
 `model.gguf` gets its folder), the models a `--config` JSON lists (llama.cpp-style servers; a lazily loading server lists
 what it may load), or the Python script. The command line is read once per process (`psutil`), only for listed processes.
 
-On a discrete card, **shared usage** is memory the GPU reaches over PCIe in system RAM. A few hundred MiB per app is normal
-staging, so a process counts as **spilled** at 512 MiB or more shared. It is listed in amber under the card with its
-spilled amount, the card shows *Spilled to system RAM N GiB*, the Overview meter turns amber and adds the amount, and a
-banner names the model: free VRAM and restart it, because a model loaded while the card was full stays spilled. An
-integrated GPU's memory is all shared, so spill never counts there and its list shows dedicated plus shared. The counts
-come from the per-process, per-adapter `GPU Process Memory` counters the page already reads (`performance.gpu_users`,
-`describe_gpu`; tested in `test_machine.py`). First seen 2026-11-17: a VoxCPM2 server (`audiocpp_server`) held 1.1 GiB
-dedicated and 2.9 GiB shared on an 8 GiB RX 7700S.
+**Shared usage** is system RAM accessible to the GPU. These counters cannot distinguish staging, normal integrated-GPU
+usage or evicted model allocations, so the dashboard reports model residency / spill as **unverified**. It does not claim
+"no spill", infer a slowdown or issue a spill warning from a fixed shared-memory threshold. Missing counters are shown
+as unavailable rather than zero. Adapter totals come from `GPU Adapter Memory`; process figures come from `GPU Process
+Memory` for the same LUID. Cross-process allocations (such as an imported VRAM pool) can be counted against both the
+holder and model server: process figures must not be summed to estimate physical usage. See Microsoft's
+[GPU counter explanation](https://devblogs.microsoft.com/directx/gpus-in-the-task-manager/).
 
 Memory is measured two ways, because they answer different questions (2026-11-16: C: filled when the page file grew to
 47 GB under 72 GB of commit, while the page still showed the editor at its 5 GiB working set):

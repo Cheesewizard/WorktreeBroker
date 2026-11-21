@@ -12,6 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import broker_state
+from lease import locked_file
 
 WAIT_SECONDS = 50
 STATES = ("request", "building", "result")
@@ -98,6 +99,49 @@ def recent(limit=10):
         if len(rows) >= limit:
             break
     return rows
+
+
+def preview(requested_by, refresh=False):
+    """Use the last successful preview, or share one pending build across sessions."""
+    config = broker_state.PROJECT.get("preview", {})
+    executable = config.get("executable")
+    if not executable or Path(executable).name != executable:
+        raise RuntimeError("Configure preview.executable in the broker's project.json first.")
+    directory = folder()
+    cache = directory.parent / "previews"
+    with locked_file(cache / "queue.lock"):
+        ticket = cache / f"{executable}.latest.json"
+        pending = None
+        if ticket.is_file():
+            try:
+                latest = state(broker_state.read_json(ticket)["build_id"])
+            except (FileNotFoundError, ValueError):
+                pass  # The request was withdrawn or moved between queue states.
+            else:
+                if latest["state"] != "done":
+                    pending = latest
+        for path in sorted(directory.glob("*.json"), reverse=True):
+            parts = path.name.split(".")
+            if len(parts) != 3 or parts[1] not in STATES:
+                continue
+            try:
+                record = broker_state.read_json(path)
+            except FileNotFoundError:
+                continue  # The editor just claimed or finished this request.
+            output = Path(record.get("output") or "")
+            if output.name != executable or output.parent.parent != cache or not record.get("development"):
+                continue
+            build_id, kind, _ = parts
+            if kind == "result" and record.get("ok") and output.is_file() and not refresh:
+                return {"build_id": build_id, "state": "ready", "output": str(output), "cached": True}
+            if kind in {"request", "building"}:
+                pending = pending or state(build_id)
+        if pending:
+            return pending
+        output = cache / uuid4().hex / executable
+        build_id = request(str(output), development=True, requested_by=requested_by)
+        broker_state.write_json(ticket, {"build_id": build_id})
+        return state(build_id)
 
 
 SCHEMA = {"type": "object", "properties": {
