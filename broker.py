@@ -210,6 +210,14 @@ def capabilities(root, route):
         "source": "Keep editing here. For views, tag rebuild methods [MethodReload] and use ui_live_reload to see your saved file in Main Unity's running game (sub-second, no checkout writes). Publish saved edits and use sync_preview to inspect another snapshot. Other Unity Editor access is reserved for Main Unity.",
         "player": "bot_start launches the configured build and applies the saved startup patch when configured. bot_status reports the run and patch results.",
     }
+    kind = route["kind"]
+    if kind in ("editor", "source") and PROJECT.get("preview", {}).get("executable"):
+        verification[kind] = (
+            "For runtime tests, start with preview_start, then use player_command and player_capture with its run_id. "
+            "Players run in parallel without an editor lease. A cached preview may be older than your edits. "
+            "Use preview_start(refresh=true) to queue Main's saved changes for a fresh build. "
+            "Reserve the editor lease for editor-only work. " + verification[kind]
+        )
     return {
         "worktree": str(root),
         "target": route["kind"],

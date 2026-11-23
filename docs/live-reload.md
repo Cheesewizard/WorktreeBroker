@@ -99,8 +99,9 @@ that already exists in the main project can be reloaded.
 - Timing: the Unity side is 0.25-2 s. A broker that's already running (a normal MCP session) adds little.
   `broker_client.py` from a terminal pays Python's start and the `mcp` import (about 4 s, more on a busy machine).
 
-**Player builds.** Live reload is editor-only. Install `com.unity.pipeline` with both of its runtime toggles off, so
-player builds contain no Pipeline runtime, compiler, interpreter or command server. Don't turn the toggles on for builds
+**Player builds.** The `ui_live_reload` tool above targets the editor. Local development players can evaluate C#
+and reload previously tagged method bodies through Pipeline. See [Players](players.md#driving-a-development-player-unity-pipeline).
+Keep the Pipeline runtime, compiler and command server out of builds
 you share. To check a build, look in its `<Player>_Data/Managed` folder: with the toggles off, the only Pipeline file is a
 small attributes DLL.
 

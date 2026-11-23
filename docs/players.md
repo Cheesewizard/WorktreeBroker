@@ -76,6 +76,8 @@ For a task that can use either target, pass `standalone_ok: true` to `editor_lea
 If the cache is empty, the tool returns a queued build ID. Concurrent requests share that build. Check
 `build_status` and call `preview_start` again after it succeeds. A cold build or a refresh still needs Main
 Unity idle in Edit mode. An existing preview stays usable while a refresh is queued or building.
+Preview binaries live under `Builds/WorktreeBroker/previews`. Unity rejects build outputs inside `Library`,
+where the build queue stores its request and result files.
 Use `preview_start {"refresh": true}` to request an updated build from the saved files in Main and use the
 returned build ID to check when it is available.
 

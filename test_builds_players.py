@@ -17,7 +17,8 @@ import lease
 
 @pytest.fixture
 def queue(tmp_path, monkeypatch):
-    folder = tmp_path / "builds"
+    folder = tmp_path / "Library" / "WorktreeBroker" / "builds"
+    monkeypatch.setattr(builds.broker_state, "REPOSITORY", tmp_path)
     monkeypatch.setattr(builds, "folder", lambda: folder)
     return folder
 
@@ -34,6 +35,11 @@ def test_each_request_is_its_own_file(queue):
 def test_relative_output_is_refused(queue):
     with pytest.raises(ValueError):
         builds.request("Builds/Game.exe")
+
+
+def test_library_output_is_refused(queue):
+    with pytest.raises(ValueError, match="Unity refuses player builds"):
+        builds.request(str(builds.broker_state.REPOSITORY / "Library" / "Game.exe"))
 
 
 def test_states_follow_the_editor(queue):
@@ -76,6 +82,7 @@ def test_preview_reuses_pending_and_last_good_build(queue, monkeypatch):
     record = queue / f"{first['build_id']}.request.json"
     body = json.loads(record.read_text())
     executable = Path(body["output"])
+    assert builds.broker_state.REPOSITORY / "Builds" / "WorktreeBroker" / "previews" in executable.parents
     executable.parent.mkdir(parents=True, exist_ok=True)
     executable.touch()
     record.rename(queue / f"{first['build_id']}.result.json")

@@ -33,6 +33,9 @@ def request(output, development=False, target=None, requested_by=None):
     output_path = Path(output)
     if not output_path.is_absolute():
         raise ValueError("output must be an absolute path (for Windows, the player's .exe)")
+    library = broker_state.REPOSITORY / "Library"
+    if output_path.resolve().is_relative_to(library.resolve()):
+        raise ValueError(f"Unity refuses player builds inside {library}. Use an output under Builds instead.")
     directory = folder()
     directory.mkdir(parents=True, exist_ok=True)
     build_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid4().hex[:6]}"
@@ -108,7 +111,7 @@ def preview(requested_by, refresh=False):
     if not executable or Path(executable).name != executable:
         raise RuntimeError("Configure preview.executable in the broker's project.json first.")
     directory = folder()
-    cache = directory.parent / "previews"
+    cache = broker_state.REPOSITORY / "Builds" / "WorktreeBroker" / "previews"
     with locked_file(cache / "queue.lock"):
         ticket = cache / f"{executable}.latest.json"
         pending = None
