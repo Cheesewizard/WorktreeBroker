@@ -94,6 +94,8 @@ an hour (marker `.runs/housekeeping.stamp`). `python housekeeping.py` forces a p
 - published snapshots for 14 days (their `refs/worktree-broker/snapshots/<id>` refs are deleted with them);
 - player runs for 7 days, unless still running;
 - session files, except Closed ones older than a day and any untouched for 7 days.
+- player builds in `Builds/Previews` and `Builds/Players`: the newest `builds.keep` (default 5) each, see
+  [Where builds go](builds.md#where-builds-go).
 
 **Editor guard** (the package's `WorktreeBroker.Editor.EditorIdleGuard`, inside Unity; see "Editor side" in
 [Project configuration](configuration.md#project-configuration)). It only stops **Play mode**. It never

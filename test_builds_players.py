@@ -35,6 +35,52 @@ def test_each_request_is_its_own_file(queue):
 def test_relative_output_is_refused(queue):
     with pytest.raises(ValueError):
         builds.request("Builds/Game.exe")
+    with pytest.raises(ValueError):
+        builds.request("Game")
+
+
+def test_bare_file_name_builds_into_players_by_id(queue):
+    build_id = builds.request("Game.exe", label="voice timing!")
+    body = json.loads((queue / f"{build_id}.request.json").read_text(encoding="utf-8"))
+    assert Path(body["output"]) == builds.players_folder() / f"{build_id}-voice-timing" / "Game.exe"
+    assert builds.state(build_id)["output"] == body["output"]
+    with pytest.raises(ValueError):
+        builds.request(r"C:\Out\A\Game.exe", label="x")
+
+
+def _fake_build(parent, build_id, *files):
+    folder = parent / build_id
+    folder.mkdir(parents=True)
+    for name in files or ("Game.exe",):
+        (folder / name).touch()
+    return folder
+
+
+def test_prune_keeps_newest_pinned_and_busy(queue, monkeypatch):
+    monkeypatch.setattr(builds.broker_state, "PROJECT", {"builds": {"keep": 2}})
+    monkeypatch.setattr(builds, "_busy_folders", lambda: {builds._key(players / "20261101-000000-aaaaaa")})
+    players = builds.players_folder()
+    ids = [f"202611{day:02}-120000-abcdef" for day in range(2, 8)]
+    for build_id in ids:
+        _fake_build(players, build_id)
+    _fake_build(players, "20261101-000000-aaaaaa")             # busy: a running player uses it
+    _fake_build(players, "20261101-000000-bbbbbb", "KEEP")     # pinned
+    _fake_build(players, ".deleting-old")                       # interrupted delete
+    (players / "notes.txt").touch()
+
+    report = builds.prune()
+    assert sorted(report["players"]) == sorted(ids[:-2])
+    left = sorted(path.name for path in players.iterdir())
+    assert left == sorted([*ids[-2:], "20261101-000000-aaaaaa", "20261101-000000-bbbbbb", "notes.txt"])
+
+
+def test_prune_counts_legacy_previews_in_the_preview_bucket(queue, monkeypatch):
+    monkeypatch.setattr(builds.broker_state, "PROJECT", {"builds": {"keep": 1}})
+    monkeypatch.setattr(builds, "_busy_folders", lambda: set())
+    legacy = _fake_build(builds._legacy_previews(), "0123456789abcdef0123456789abcdef")
+    newest = _fake_build(builds.previews_folder(), "20991231-235959-ffffff")
+    assert builds.prune()["previews"] == [legacy.name]
+    assert newest.is_dir() and not legacy.exists()
 
 
 def test_library_output_is_refused(queue):
@@ -82,7 +128,8 @@ def test_preview_reuses_pending_and_last_good_build(queue, monkeypatch):
     record = queue / f"{first['build_id']}.request.json"
     body = json.loads(record.read_text())
     executable = Path(body["output"])
-    assert builds.broker_state.REPOSITORY / "Builds" / "WorktreeBroker" / "previews" in executable.parents
+    assert executable.parent.parent == builds.previews_folder()
+    assert executable.parent.name == first["build_id"]
     executable.parent.mkdir(parents=True, exist_ok=True)
     executable.touch()
     record.rename(queue / f"{first['build_id']}.result.json")

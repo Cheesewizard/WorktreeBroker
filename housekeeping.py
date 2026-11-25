@@ -12,9 +12,10 @@ and deletes the rest:
 | published snapshots (`.sync/published/*` and their `refs/worktree-broker/snapshots/<id>`) | last 14 days |
 | player runs (`.runs/<route>/<run id>/`) | last 7 days, and any still running |
 | session files (`.sessions/*.json`) | everything but Closed ones older than a day and any untouched for 7 days |
+| player builds (`Builds/Previews/*`, `Builds/Players/*`) | newest `builds.keep` (default 5) per folder, see builds.py |
 
-`run()` is cheap and throttled to once an hour (a marker file), so every broker can call it at start. Nothing outside
-the broker's own folders is touched except the snapshot refs it created itself.
+`run()` is cheap and throttled to once an hour (a marker file), so every broker can call it at start. Outside the broker's own
+folders it touches only the snapshot refs it created itself and the two build folders builds.py manages.
 """
 
 import json
@@ -115,6 +116,15 @@ def _sessions(now):
     return removed
 
 
+def _builds():
+    try:
+        import builds
+
+        return sum(len(removed) for removed in builds.prune().values())
+    except Exception:  # noqa: BLE001 - a build folder in use or a missing main route must not stop the other pruning
+        return 0
+
+
 def run(force=False, now=None):
     """Prune once an hour at most. Returns {what: items removed}, or None when skipped by the throttle."""
     now = time.time() if now is None else now
@@ -129,6 +139,7 @@ def run(force=False, now=None):
         "published": _published(now),
         "player_runs": _player_runs(now),
         "sessions": _sessions(now),
+        "builds": _builds(),
     }
 
 

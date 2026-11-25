@@ -24,7 +24,7 @@ These tools are on the main editor route and on every source route.
 
 | Tool | Arguments | What it does |
 | --- | --- | --- |
-| `build_player` | `output` (absolute path of the player; for Windows the `.exe`), `development` (bool, default false), `target` (optional Unity `BuildTarget` name, for example `StandaloneWindows64`) | Queues a build. Waits up to 50 s, then returns the `build_id` and the current state. |
+| `build_player` | `output` (the player's file name alone, for example `MyGame.exe`, which builds into `Builds/Players/<build id>[-label]/`; or an absolute path, which is never cleaned up), `label` (optional folder suffix), `development` (bool, default false), `target` (optional Unity `BuildTarget` name, for example `StandaloneWindows64`) | Queues a build. Waits up to 50 s, then returns the `build_id` and the current state. |
 | `build_status` | `build_id` | Waits up to 50 s for the build and returns its state. Call it again to keep waiting. |
 | `build_list` | none | Lists the ten most recent builds and their states. |
 | `build_withdraw` | `build_id` | Removes a request that hasn't started yet. |
@@ -76,6 +76,30 @@ This is Landgrab's handler. It pins the target and calls Unity's build itself. T
   result still shows the requested one.
 - Mark exactly one method. Two or more `[BuildHandler]` methods make every build fail with a list of them.
 - With no handler, the queue calls `BuildPipeline.BuildPlayer(options)` itself.
+
+## Where builds go
+
+Builds used to land wherever each chat chose (one folder per experiment, plus a random-hex folder per preview build), and
+nothing deleted them: about 65 GB of 3.8 GB preview players piled up in a day and a half. Now the broker manages two
+folders under `builds.folder` (`project.json`, default `<repo>/Builds`), each with one folder per build named by its
+build id, so they sort by time and match `build_status`:
+
+| Folder | Holds |
+| --- | --- |
+| `Previews/<build id>/` | `preview_start`'s cached development players. |
+| `Players/<build id>[-label]/` | `build_player` requests whose `output` is a file name alone. |
+
+Each keeps the newest `builds.keep` folders (default 5). The rest are deleted whenever a build is queued and by the hourly
+housekeeping, except:
+
+- a build that is still queued or building;
+- the preview `preview_start` would hand out now, even if newer preview builds failed;
+- a folder a running process started from (the process list, and as a backstop the folder is renamed before it is
+  deleted, which Windows refuses while a file in it is open);
+- any folder with a file named `KEEP` in it. Pinned folders don't count toward the limit.
+
+An absolute `output` anywhere else, and anything else under the builds folder, is never touched. Previews from before this
+change (`Builds/WorktreeBroker/previews/<hex>`) count toward the preview limit, so that folder empties itself.
 
 ## The exchange files
 

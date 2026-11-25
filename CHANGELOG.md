@@ -4,6 +4,11 @@ Worktree Broker for Unity.
 
 ## Unreleased
 
+- Build retention and layout: managed builds go to `Builds/Previews/<build id>/` (`preview_start`) and
+  `Builds/Players/<build id>[-label]/` (`build_player` with a bare file name and optional `label`). Each folder keeps the
+  newest `builds.keep` (default 5); older ones are deleted on each new request and by housekeeping, never one that is
+  queued, building, in use by a running process, the current preview, or pinned with a `KEEP` file. See
+  `docs/builds.md#where-builds-go`.
 - Build queue: `build_player`, `build_status`, `build_list` and `build_withdraw` queue player builds in the main editor, one
   at a time while it is idle. Each request is its own file, so two chats can't overwrite each other's. The project's one
   `[BuildHandler]` method (in the package's `BuildQueue`) decides how it builds. See `docs/builds.md`.
