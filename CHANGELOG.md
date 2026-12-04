@@ -4,6 +4,11 @@ Worktree Broker for Unity.
 
 ## Unreleased
 
+- Dashboard Overview and Machine reworked so they answer questions instead of listing readings: a summary sentence
+  (what needs you, the editor, room to start more), chats named by their own titles with their last Unity call, a
+  compact editor card with the compile folded in, and memory reduced to RAM, reserved memory and the discrete GPU.
+  Machine leads with what can be started, folds phantom copies of one GPU (the 780M showed four times), says the GPU
+  caveat once and keeps room for the Unity process table. "Reserved (commit)" is now "Reserved memory".
 - Commits never take another chat's edits silently: the session hook records every Edit/Write with the editing chat,
   and `commit.py`/`commit_paths` refuse a file another chat edited since its last commit, naming it. `--patch`
   (`patch`) commits only your hunks; `--include-others` takes theirs on purpose. See `docs/checks-and-git.md`.

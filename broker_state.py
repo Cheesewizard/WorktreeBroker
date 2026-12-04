@@ -333,17 +333,57 @@ def chats(servers, sessions, lease_pid=None, now=None):
         if not detail:
             detail = "no tool calls yet" if not server.get("last_call") else f"last tool: {server.get('last_tool')}"
         result.append({"id": f"pid:{server['pid']}", "label": presence.client_label(server.get("client")),
-                       "state": state, "updated_at": last, "detail": detail,
-                       "holds_lease": lease_pid == server["pid"], "session": match})
+                       "title": session_title(match), "state": state, "updated_at": last, "detail": detail,
+                       "busy": bool(server.get("busy")), "last_tool": server.get("last_tool"),
+                       "last_call": server.get("last_call"), "holds_lease": lease_pid == server["pid"],
+                       "session": match})
     for session in visible_sessions(sessions, now):
         if session["id"] in used:
             continue
         state = display_state(session, now)  # it may be working without the shared tools: keep its state
         label = session.get("title") or SOURCE_LABELS.get(session.get("source"), "AI chat")
-        result.append({"id": f"session:{session['id']}", "label": label, "state": state,
-                       "updated_at": session.get("updated_at", 0), "detail": "not connected to the broker",
-                       "holds_lease": False, "session": session})
+        result.append({"id": f"session:{session['id']}", "label": label, "title": session_title(session),
+                       "state": state, "updated_at": session.get("updated_at", 0), "detail": "no Unity calls",
+                       "busy": False, "last_tool": None, "last_call": None, "holds_lease": False,
+                       "session": session})
     return result
+
+
+_TITLES = {}  # transcript path -> (bytes read, title)
+
+
+def session_title(session):
+    """The chat's name as Claude Code shows it: the last `custom-title` line of its transcript
+    (~/.claude/projects/<folder>/<session id>.jsonl). Only that line is read; later calls read only what was appended.
+    None for Codex chats and chats without a title."""
+    if not session or session.get("source", "claude") != "claude" or not session.get("id"):
+        return None
+    try:
+        paths = list((Path.home() / ".claude" / "projects").glob(f"*/{session['id']}.jsonl"))
+        if not paths:
+            return None
+        path = paths[0]
+        size = path.stat().st_size
+        offset, title = _TITLES.get(path, (0, None))
+        if size < offset:
+            offset, title = 0, None
+        if size > offset:
+            with open(path, "rb") as handle:
+                handle.seek(offset)
+                for line in handle:
+                    if line.endswith(b"\n"):
+                        offset += len(line)
+                    else:
+                        break  # a line still being written: read it next time
+                    if b'"custom-title"' in line:
+                        try:
+                            title = json.loads(line).get("customTitle") or title
+                        except ValueError:
+                            pass
+            _TITLES[path] = (offset, title)
+        return title
+    except OSError:
+        return None
 
 
 def ai_status(sessions, now=None):

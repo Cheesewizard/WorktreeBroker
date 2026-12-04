@@ -124,13 +124,13 @@ def sample_like_2026_11_16():
 
 def test_describe_shows_reserved_page_file_disk_and_helpers():
     text = performance.describe(sample_like_2026_11_16())
-    assert text["commit"].startswith("Reserved (commit)  71.9 of 78.7 GiB")
+    assert text["commit"].startswith("Reserved memory  71.9 of 78.7 GiB")
     assert "47.4 GiB on disk" in text["page_file"] and "system-managed" in text["page_file"]
     assert text["page_file_level"] == "warn"
     assert text["disk_level"] == "error" and text["disk"].startswith("Drive C:  4.0 GiB free")
     assert text["consumers"].startswith("Largest process groups by reserved memory  ·  Unity.exe ×3 16.7 GiB (5.1 in RAM)")
     assert "powershell.exe ×18 reserving 1.2 GiB (3 whose parent has exited)" in text["helpers"]
-    assert "Limited by reserved memory" in text["capacity"] and text["room_short"].endswith("(commit)")
+    assert "Limited by reserved memory" in text["capacity"] and text["room_short"].startswith(("Room for", "No room"))
     levels = [level for level, _ in text["banners"]]
     assert levels == ["warn", "warn", "error"]  # commit at 91 %, page file grown, drive nearly full
 
@@ -242,11 +242,34 @@ def test_identical_physical_gpus_remain_separate_even_when_idle(monkeypatch):
     first = dict(RX, hardware=(1, 2, 3))
     second = dict(first, luid=(0, 9))
     monkeypatch.setattr(performance, "adapters", lambda: [first, second])
-    usage = {(0, 1): {"Dedicated Usage": GIB, "Shared Usage": 0}}
+    # A real idle GPU still reports counters (zeros); only phantom LUIDs report none (see the next test).
+    usage = {(0, 1): {"Dedicated Usage": GIB, "Shared Usage": 0}, (0, 9): {"Dedicated Usage": 0, "Shared Usage": 0}}
     matched = performance.matched_adapters(usage)
     assert len(matched) == 2
     assert matched[0]["usage"] == usage[(0, 1)]
-    assert matched[1]["usage"] is None
+    assert matched[1]["usage"] == usage[(0, 9)]
+
+
+def test_copies_of_one_gpu_without_counters_are_folded(monkeypatch):
+    # DXGI lists the 780M iGPU under four LUIDs; only one has memory counters.
+    igpu = dict(RX, name="AMD Radeon(TM) 780M", hardware=(4098, 5567, 1), luid=(0, 1))
+    copies = [dict(igpu, luid=(0, 2)), dict(igpu, luid=(0, 3))]
+    monkeypatch.setattr(performance, "adapters", lambda: [*copies, igpu])
+    matched = performance.matched_adapters({(0, 1): {"Dedicated Usage": GIB, "Shared Usage": 0}})
+    assert [adapter["luid"] for adapter in matched] == [(0, 1)]
+    monkeypatch.setattr(performance, "adapters", lambda: copies)
+    assert len(performance.matched_adapters({})) == 1  # none counted: still one card, not two
+
+
+def test_room_sentence_says_what_can_start():
+    sample = sample_like_2026_11_16()
+    sample["room"] = {"players": 2, "editor": False, "editors_running": 1, "ram_spare": 3.0, "commit_spare": 5.6,
+                      "limited_by": "commit"}
+    text = performance.describe(sample)
+    assert text["room_short"] == "Room for 2 more players, not another editor" and text["room_level"] == "ok"
+    sample["room"].update(players=0)
+    text = performance.describe(sample)
+    assert text["room_short"] == "No room for another player or editor" and text["room_level"] == "warn"
 
 
 def test_missing_process_counter_is_reported_as_unavailable():
@@ -273,6 +296,8 @@ def test_dashboard_renders_all_adapters_and_restores_cards_without_changing_focu
         dashboard.rail = SimpleNamespace(badge=lambda *args: None)
         dashboard.chip_memory = ui.Pill(root, "")
         dashboard.chip_cpu = ui.Pill(root, "")
+        dashboard.chip_editor = ui.Pill(root, "")
+        dashboard.chip_chats = ui.Pill(root, "")
         dashboard.build_overview(ttk.Frame(root))
         dashboard.build_machine(ttk.Frame(root))
         sample = sample_like_2026_11_16()
@@ -283,10 +308,12 @@ def test_dashboard_renders_all_adapters_and_restores_cards_without_changing_focu
         ])
         dashboard.render_performance(sample)
         assert len(dashboard.gpu_users) == 3
-        assert "1.00 of 16.00 GiB shared" in dashboard.overview_meters["gpu0_shared"][1].cget("text")
-        assert "unavailable" in dashboard.overview_meters["gpu2_dedicated"][1].cget("text")
+        # Overview shows the discrete GPU's video memory only; Machine has a card per GPU and the caveat once.
+        assert "video memory  7.0 of" in dashboard.overview_meters["gpu"][1].cget("text")
+        assert "(integrated)" in dashboard.machine_cards["gpu1"][0].title.cget("text")
         assert dashboard.machine_cards["gpu2"][0].outer.grid_info()["row"] == 1
-        assert "unverified" in dashboard.gpu_users["gpu0"][0].cget("text")
+        assert "unverified" in dashboard.gpu_note.cget("text")
+        assert "Room for" in dashboard.room_line.cget("text") or "No room" in dashboard.room_line.cget("text")
         sample["gpus"], original = [], sample["gpus"]
         dashboard.render_performance(sample)
         assert not dashboard.machine_cards["gpu0"][0].outer.grid_info()

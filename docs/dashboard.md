@@ -10,22 +10,28 @@ calls that failed or were cut off in the last hour, and low memory. Styling is `
 styles on Tk's `clam` theme, cards, pills, meters; no third-party theme). The window is DPI aware, so pixel sizes go
 through `dashboard_ui.px` to scale with the display.
 
-- **Overview.** The shared editor as a card: its state (Free, Leased, In use, In Play mode, Compiling, Not answering),
-  the call running now with a bar towards its time limit, the lease with a bar towards its expiry, the last broker call
-  and the guard's last action, plus **Free the editor**. Beside it the main checkout's compile (the broken files, if
-  any). Below, every live chat (and any not closed in the last 6 h) across worktrees, and machine headroom: RAM,
-  commit and GPU meters that turn amber and red, the Unity editors and players using memory, and a low-memory warning.
-  Double-click a chat to open it on the Worktrees page.
+- **Overview.** Answers, top to bottom, "does anything need me, who is doing what, can I use the editor or start a
+  player". One coloured sentence on top ("Nothing needs you (2 working) · Editor free · Room for 1 more player, not
+  another editor"; amber when a chat needs you, red when main doesn't compile). Below it every live chat (and any not
+  closed in the last 6 h), named by its own title, with its state, worktree, last Unity call and when it last changed.
+  At the bottom the shared editor (a state pill, only the lines that say something: a running call, the lease, Play
+  mode, the compile, when it was last used; **Free the editor** appears only when there is Play mode or a lease to end)
+  and memory (RAM, reserved memory and the discrete GPU's video memory; a warning only for a problem that stops work).
+  The header chips are hidden on Overview because the sentence says the same. Double-click a chat to open it on the
+  Worktrees page.
 - **Worktrees.** The table below, with a name/branch filter and **Show idle worktrees** (off by default: a worktree is
-  idle without a Unity window or a chat in the last day; closed chats show only with it on). Chats carry a short id
-  (`Claude Code · pid 50228`, `Claude Code · 3f2a`). A details pane shows the selection with **Jump to window**, **Open
+  idle without a Unity window or a chat in the last day; closed chats show only with it on). Chats show their own title (the
+  last `custom-title` line of a Claude Code transcript, `broker_state.session_title`), else a short id
+  (`Claude Code · pid 50228`, `Codex · 3f2a`). A details pane shows the selection with **Jump to window**, **Open
   folder**, **Start player** (and Pause / Resume / Recover with a Codex control host).
 - **Activity.** The call log (`.runs/activity.jsonl`) and the guard's actions (`editor-guard.jsonl`, in `<project>/Library/WorktreeBroker/`), newest first:
   time, chat, worktree, tool, duration and result. Slow calls (60 s+) are amber; failed calls are red with the error
   message (the log now keeps it, never arguments or results); calls the broker cut off at their limit say so. Filter by
   editor calls, problems or guard actions; the summary gives the last hour's calls, failures and longest call.
-- **Machine.** Memory and per-GPU cards, capacity for more editors and players, every Unity process with its helpers
-  and GPU memory, and the largest process groups.
+- **Machine.** First what can be started and what limits it, then CPU, memory and one card per GPU (copies of one GPU
+  that DXGI lists under extra LUIDs without memory counters are folded; an integrated GPU's always-full carve-out is
+  drawn grey, not red), the GPU caveat once, every Unity process with its helpers and GPU memory, and the largest
+  process groups.
 
 **Worktrees page.** One row per worktree of the project, with its AI chats under it, named by their MCP client (Claude Code,
 Codex, Cursor, ...); a Claude chat and a Codex chat can work side by side in different worktrees. The most urgent rows
@@ -61,8 +67,9 @@ the worktree, and whether a tool call is running. That alone lists a chat as **C
 client, with or without hooks; the file is removed when the broker exits and ignored once its process is gone. Hooks
 (optional) write one small file per session in `.sessions/`: the session id, worktree, state, source, time and parent
 processes, which match the session to its broker and add **Needs you** / **Your turn**. A hook session with no broker is
-listed with "not connected to the broker". The lease holder's chat says "holds the editor lease", and the lease holder
-name is the client ("Codex in 857f (broker 1234)"). No prompts or transcripts are ever recorded.
+listed with no Unity call ("—"). The lease holder's chat says "holds the editor lease", and the lease holder
+name is the client ("Codex in 857f (broker 1234)"). No prompts or transcripts are ever recorded; the
+dashboard reads only a Claude Code transcript's `custom-title` lines, to name the chat.
 - **Claude Code:** user-level hooks in `~/.claude/settings.json` (SessionStart, UserPromptSubmit, Notification, Stop,
   SessionEnd) run `session_hook.py --source claude` **asynchronously**, so they never slow a session. Sessions outside
   one of the project's worktrees are ignored: the hook checks that the folder's git common directory is the main checkout's.

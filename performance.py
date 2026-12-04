@@ -29,7 +29,20 @@ def adapters():
 
 
 def matched_adapters(usage):
-    return [dict(adapter, usage=usage.get(adapter["luid"])) for adapter in adapters()]
+    """Each GPU with its memory counters. DXGI can list one physical GPU under several LUIDs (the 780M iGPU shows up
+    four times, only one with counters); a copy without counters is dropped when a sibling with the same hardware id
+    has them. Identical physical GPUs that each have counters stay separate."""
+    matched = [dict(adapter, usage=usage.get(adapter["luid"])) for adapter in adapters()]
+    counted = {adapter["hardware"] for adapter in matched if adapter["usage"] is not None}
+    kept, seen = [], set()
+    for adapter in matched:
+        if adapter["usage"] is None and adapter["hardware"] in counted:
+            continue
+        if adapter["usage"] is None and adapter["hardware"] in seen:
+            continue  # several counterless copies and none counted: one card is enough
+        seen.add(adapter["hardware"])
+        kept.append(adapter)
+    return kept
 
 
 def system_counters():
@@ -469,11 +482,12 @@ def describe(sample):
     out = {"banners": []}
     if system:
         committed, limit = system["committed"], system["commit_limit"]
-        out["commit"] = (f"Reserved (commit)  {committed / gib:.1f} of {limit / gib:.1f} GiB  ·  "
-                         f"{max(0, limit - committed) / gib:.1f} GiB headroom")
+        # "Reserved" is Windows' commit charge: memory promised to programs, backed by RAM plus the page file.
+        out["commit"] = (f"Reserved memory  {committed / gib:.1f} of {limit / gib:.1f} GiB  ·  "
+                         f"{max(0, limit - committed) / gib:.1f} GiB left")
         out["commit_fraction"] = committed / max(1, limit)
     else:
-        out["commit"], out["commit_fraction"] = "Reserved (commit)  unavailable", 0.0
+        out["commit"], out["commit_fraction"] = "Reserved memory  unavailable", 0.0
 
     page = sample.get("page_file") or {}
     if page.get("paths"):
@@ -500,9 +514,11 @@ def describe(sample):
     room = sample.get("room") or {}
     players, editor, running = room.get("players", 0), room.get("editor", False), room.get("editors_running", 0)
     # Both budgets are net of what the broker keeps free (RESERVE_GIB of RAM, COMMIT_RESERVE_GIB of commit).
-    ram_basis = f"{room.get('ram_spare', 0):.1f} GiB spare RAM (editor ~{EDITOR_GIB:.0f}, player ~{PLAYER_GIB:.0f})"
-    commit_basis = (f"{room['commit_spare']:.1f} GiB spare commit (editor ~{EDITOR_COMMIT_GIB:.0f}, "
-                    f"player ~{PLAYER_COMMIT_GIB:.0f})" if room.get("commit_spare") is not None else None)
+    ram_basis = (f"{room.get('ram_spare', 0):.1f} GiB of RAM to spare (an editor needs ~{EDITOR_GIB:.0f}, "
+                 f"a player ~{PLAYER_GIB:.0f})")
+    commit_basis = (f"{room['commit_spare']:.1f} GiB of reserved memory to spare (an editor needs "
+                    f"~{EDITOR_COMMIT_GIB:.0f}, a player ~{PLAYER_COMMIT_GIB:.0f})"
+                    if room.get("commit_spare") is not None else None)
     if room.get("limited_by") == "commit":
         basis = f"by reserved memory: {commit_basis}; {ram_basis}"
     else:
@@ -510,8 +526,14 @@ def describe(sample):
     out["capacity"] = (f"{_plural(running, 'Unity editor')} running  ·  room for {players} more "
                        f"player{'' if players == 1 else 's'}  ·  {'room' if editor else 'no room'} for another editor\n"
                        f"Limited {basis}")
-    out["room_short"] = (f"{'Room' if editor else 'No room'} for another editor · {players} more "
-                         f"player{'' if players == 1 else 's'} ({'commit' if room.get('limited_by') == 'commit' else 'RAM'})")
+    # One sentence for the Overview: what can be started, nothing about how it was worked out.
+    plural = "" if players == 1 else "s"
+    if players:
+        out["room_short"] = f"Room for {players} more player{plural}" + (
+            " and another editor" if editor else ", not another editor")
+    else:
+        out["room_short"] = "No room for another player or editor"
+    out["room_level"] = "ok" if players else "warn"
 
     top = "  ·  ".join(
         f"{name}{' ×' + str(group['count']) if group['count'] > 1 else ''} {group['commit'] / gib:.1f} GiB "
@@ -558,7 +580,7 @@ def describe_gpu(adapter):
         users.append(f"{what}\n  {dedicated} dedicated · {shared} shared")
     if len(listed) > GPU_USERS_SHOWN:
         users.append(f"+{len(listed) - GPU_USERS_SHOWN} more processes")
-    return {"users": users, "memory_note": (
+    return {"users": users, "integrated": adapter.get("dedicated_max", 0) < GIB, "memory_note": (
         "Model residency / spill: unverified.\n"
         "Shared memory is system RAM accessible to this GPU; it does not prove eviction.\n"
         "Process figures can count the same allocation more than once; do not add them together.")}

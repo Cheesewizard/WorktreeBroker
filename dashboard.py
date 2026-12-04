@@ -29,6 +29,7 @@ from session_control import inspect, pause, recover_next, resume, session_host
 from windows import confirm_focus, jump_to_window
 
 GIB = 1024 ** 3
+GPU_USERS_ON_CARD = 4  # Machine page GPU cards: the biggest few processes, one line each
 
 
 def refresh_failure_text(error, since, attempts, have_list=False):
@@ -167,7 +168,7 @@ class Dashboard:
         header.pack(fill="x")
         self.page_title = ttk.Label(header, text="", style="PageTitle.TLabel")
         self.page_title.pack(side="left")
-        chips = ttk.Frame(header)
+        chips = self.chips = ttk.Frame(header)
         chips.pack(side="right")
         self.chip_memory = ui.Pill(chips, "RAM …")
         self.chip_memory.pack(side="right", padx=(ui.px(6), 0))
@@ -196,6 +197,11 @@ class Dashboard:
         self.page = key
         self.pages[key].pack(fill="both", expand=True)
         self.rail.select(key)
+        # Overview's summary sentence says what the chips say; the chips are for the other pages.
+        if key == "overview":
+            self.chips.pack_forget()
+        else:
+            self.chips.pack(side="right")
         self.page_title.configure(text={"overview": "Overview", "worktrees": "Worktrees", "activity": "Activity",
                                         "machine": "Machine", "usage": "Token usage"}[key])
         if key in {"overview", "machine"}:
@@ -206,75 +212,84 @@ class Dashboard:
     # ---------------------------------------------------------------- overview
 
     def build_overview(self, page):
-        page.columnconfigure(0, weight=3, uniform="overview")
-        page.columnconfigure(1, weight=2, uniform="overview")
-        page.rowconfigure(1, weight=1)
+        """Overview answers, top to bottom: does anything need me, who is doing what, can I use the editor or start
+        a player. One summary sentence, the chats, then the editor and memory in two small cards."""
+        self.summary = tk.Label(page, text="Checking…", anchor="w", justify="left", padx=ui.px(16), pady=ui.px(12),
+                                font=(self.fonts["display"], 13))
+        self.summary.pack(fill="x", pady=(0, ui.px(12)))
+        self.summary.bind("<Configure>", lambda event: self.summary.configure(
+            wraplength=max(ui.px(300), event.width - ui.px(32))))
+        self.summary_parts = {"chats": None, "editor": None, "room": None}
 
-        editor = ui.Card(page, "Shared editor")
-        editor.grid(row=0, column=0, sticky="nsew", padx=(0, ui.px(12)), pady=(0, ui.px(12)))
-        self.editor_pill = ui.Pill(editor.header, "Checking…")
-        self.editor_pill.pack(side="left", padx=(ui.px(10), 0))
-        self.free_button = ttk.Button(editor.header, text="Free the editor", style="Danger.TButton",
-                                      command=self.free_editor, state="disabled")
-        self.free_button.pack(side="right")
-        self.editor_headline = ttk.Label(editor, text="", style="Big.TLabel")
-        self.editor_headline.pack(anchor="w")
-        grid = ttk.Frame(editor, style="Card.TFrame")
-        grid.pack(fill="x", pady=(ui.px(12), 0))
-        grid.columnconfigure(1, weight=1)
-        self.editor_rows = {}
-        for index, (key, caption) in enumerate((("running", "Running now"), ("lease", "Lease"),
-                                                 ("used", "Last broker call"), ("guard", "Editor guard"))):
-            ttk.Label(grid, text=caption, style="Caption.TLabel").grid(row=index * 2, column=0, sticky="nw",
-                                                                        padx=(0, ui.px(16)), pady=(ui.px(6), 0))
-            value = ttk.Label(grid, text="—", style="Value.TLabel", wraplength=ui.px(520), justify="left")
-            value.grid(row=index * 2, column=1, sticky="w", pady=(ui.px(6), 0))
-            meter = ui.Meter(grid, height=5, warn=0.6, bad=0.85)
-            meter.grid(row=index * 2 + 1, column=1, sticky="ew", pady=(ui.px(4), ui.px(2)))
-            meter.grid_remove()
-            self.editor_rows[key] = (value, meter)
-        grid.bind("<Configure>", lambda event: [value.configure(wraplength=max(ui.px(240), event.width - ui.px(150)))
-                                                for value, _ in self.editor_rows.values()])
-
-        compile_card = ui.Card(page, "Main checkout compile")
-        compile_card.grid(row=0, column=1, sticky="nsew", pady=(0, ui.px(12)))
-        self.compile_pill = ui.Pill(compile_card.header, "…")
-        self.compile_pill.pack(side="left", padx=(ui.px(10), 0))
-        self.compile_headline = ttk.Label(compile_card, text="", style="Value.TLabel", wraplength=ui.px(360), justify="left")
-        self.compile_headline.pack(anchor="w")
-        self.compile_files = ttk.Label(compile_card, text="", style="Error.TLabel", wraplength=ui.px(360), justify="left")
-        self.compile_files.pack(anchor="w", pady=(ui.px(8), 0))
-        compile_card.bind("<Configure>", lambda event: [label.configure(wraplength=max(ui.px(220), event.width - ui.px(8)))
-                                                        for label in (self.compile_headline, self.compile_files)])
+        bottom = ttk.Frame(page)
+        bottom.pack(side="bottom", fill="x", pady=(ui.px(12), 0))
+        bottom.columnconfigure((0, 1), weight=1, uniform="overview")
 
         chats = ui.Card(page, "AI chats")
-        chats.grid(row=1, column=0, sticky="nsew", padx=(0, ui.px(12)))
+        chats.pack(fill="both", expand=True)
         self.chats_count = ttk.Label(chats.header, text="", style="CardMuted.TLabel")
         self.chats_count.pack(side="right")
         frame, self.chat_tree = ui.scrolled_tree(chats, (
-            ("state", "State", 120, "w"), ("chat", "Chat", 200, "w"), ("worktree", "Worktree", 130, "w"),
-            ("doing", "Doing", 260, "w"), ("when", "Last activity", 110, "w")), show="headings", stretch="doing")
+            ("state", "State", 120, "w"), ("chat", "Chat", 320, "w"), ("worktree", "Worktree", 150, "w"),
+            ("unity", "Last Unity call", 220, "w"), ("when", "Updated", 100, "w")), show="headings", stretch="chat")
         frame.pack(fill="both", expand=True)
         self.chat_empty = ttk.Label(chats, text="No AI chat is active. Chats appear here as soon as they connect "
                                     "to the broker or a hook reports.", style="CardMuted.TLabel")
         self.chat_tree.bind("<Double-1>", self.open_chat_worktree)
 
-        machine = ui.Card(page, "Machine headroom")
-        machine.grid(row=1, column=1, sticky="nsew")
-        self.machine_warning = ttk.Label(machine, text="", style="Error.TLabel", wraplength=ui.px(360), justify="left")
+        # The editor: a pill for its state, then only the lines that say something (a running call, a lease, Play
+        # mode, a broken compile). Free and idle is the pill, the compile line and when it was last used.
+        editor = ui.Card(bottom, "Shared editor")
+        editor.grid(row=0, column=0, sticky="nsew", padx=(0, ui.px(12)))
+        self.editor_pill = ui.Pill(editor.header, "Checking…")
+        self.editor_pill.pack(side="left", padx=(ui.px(10), 0))
+        self.free_button = ttk.Button(editor.header, text="Free the editor", style="Danger.TButton",
+                                      command=self.free_editor)
+        grid = ttk.Frame(editor, style="Card.TFrame")
+        grid.pack(fill="x")
+        grid.columnconfigure(0, weight=1)
+        self.editor_rows = {}
+        for index, key in enumerate(("running", "lease", "play", "compile", "files", "used")):
+            style = {"files": "Error.TLabel", "used": "CardMuted.TLabel"}.get(key, "Value.TLabel")
+            value = ttk.Label(grid, text="", style=style, wraplength=ui.px(420), justify="left")
+            value.grid(row=index * 2, column=0, sticky="w", pady=(ui.px(4), 0))
+            meter = ui.Meter(grid, height=5, warn=0.6, bad=0.85)
+            meter.grid(row=index * 2 + 1, column=0, sticky="ew", pady=(ui.px(3), ui.px(2)))
+            meter.grid_remove()
+            self.editor_rows[key] = (value, meter)
+        grid.bind("<Configure>", lambda event: [value.configure(wraplength=max(ui.px(200), event.width - ui.px(8)))
+                                                for value, _ in self.editor_rows.values()])
+
+        # Memory: what can be started, then RAM, reserved memory and the discrete GPU. The rest is on Machine.
+        machine = ui.Card(bottom, "Memory")
+        machine.grid(row=0, column=1, sticky="nsew")
+        self.room_line = ttk.Label(machine, text="Sampling…", style="Value.TLabel", font=(self.fonts["ui"], 10, "bold"),
+                                   wraplength=ui.px(420), justify="left")
+        self.room_line.pack(anchor="w", pady=(0, ui.px(8)))
+        self.machine_warning = ttk.Label(machine, text="", style="Error.TLabel", wraplength=ui.px(420), justify="left")
         self.overview_meters = {}
-        for key in ("cpu", "ram", "commit"):
+        for key in ("ram", "commit", "gpu"):
             row = ttk.Frame(machine, style="Card.TFrame")
             label = ttk.Label(row, text="", style="CardMuted.TLabel")
             label.pack(anchor="w")
             meter = ui.Meter(row, height=8)
-            meter.pack(fill="x", pady=(ui.px(3), ui.px(10)))
+            meter.pack(fill="x", pady=(ui.px(3), ui.px(8)))
+            row.pack(fill="x")
             self.overview_meters[key] = (row, label, meter)
-        self.room_line = ttk.Label(machine, text="Sampling…", style="Value.TLabel", wraplength=ui.px(360), justify="left")
-        self.room_line.pack(side="bottom", anchor="w")
-        # The Unity editors and players using that memory (the Machine page has the full table).
-        self.unity_list = ttk.Label(machine, text="", style="CardMuted.TLabel", justify="left")
-        self.unity_list.pack(side="bottom", anchor="w", fill="x", pady=(0, ui.px(12)))
+        machine.bind("<Configure>", lambda event: [label.configure(wraplength=max(ui.px(200), event.width - ui.px(40)))
+                                                   for label in (self.room_line, self.machine_warning)])
+
+    def show_summary(self, part=None, text=None, level=None):
+        """The sentence at the top of Overview: chats, editor, room. Its colour is the most urgent part's."""
+        if part:
+            self.summary_parts[part] = (text, level)
+        parts = [value for value in self.summary_parts.values() if value]
+        order = ["needs", "error", "warn", "turn", "working", "ok", "idle"]
+        worst = min((level for _, level in parts), key=lambda level: order.index(level) if level in order else 99,
+                    default="idle")
+        fg, bg = ui.STATES.get(worst, ui.STATES["idle"])
+        self.summary.configure(text="   ·   ".join(text for text, _ in parts) or "Checking…", foreground=fg,
+                               background=bg)
 
     def show_editor(self):
         state = self.editor
@@ -287,77 +302,97 @@ class Dashboard:
         elif not playing and state["reachable"]:
             self.play_since = None
         holder, held = state.get("holder"), state.get("lease")
-        # A running broker call wins: the editor's main thread is busy with it, so it can't answer the status ping.
-        if holder:
-            word, kind, headline = "In use", "working", f"{holder['client']} is running {holder['tool']}."
-        elif not state["reachable"]:
-            word, kind, headline = "Not answering", "stopped", "The editor isn't answering: closed, busy or reloading."
-        elif state["compiling"]:
-            word, kind, headline = "Compiling", "warn", "Compiling scripts or reloading the domain."
-        elif playing:
-            minutes = int((now - self.play_since) // 60) if self.play_since else 0
-            paused = " (paused)" if state["play_mode"] == "paused" else ""
-            idle = now - max(state["last_use"] or 0, self.play_since or 0) > 600
-            word, kind = ("In Play mode", "warn" if idle else "turn")
-            headline = f"In Play mode{paused} for {minutes} min" + (", unused for 10+ min." if idle else ".")
-        else:
-            word, kind, headline = "Free", "ok", "Free: not in Play mode, nothing running."
-        if held and kind == "ok":
-            word, kind = "Leased", "turn"
-        self.editor_pill.set(word, kind)
-        self.chip_editor.set(f"Editor · {word}", kind)
-        self.editor_headline.configure(text=headline)
 
-        def row(key, text, fraction=None, colour=None):
+        def row(key, text="", fraction=None, colour=None):
             value, meter = self.editor_rows[key]
             value.configure(text=text)
+            if text:
+                value.grid()
+            else:
+                value.grid_remove()
             if fraction is None:
                 meter.grid_remove()
             else:
                 meter.grid()
                 meter.set(fraction, colour)
 
+        # A running broker call wins: the editor's main thread is busy with it, so it can't answer the status ping.
+        play_text = ""
+        if holder:
+            word, kind = "In use", "working"
+        elif not state["reachable"]:
+            word, kind = "Not answering", "stopped"
+        elif state["compiling"]:
+            word, kind = "Compiling", "warn"
+        elif playing:
+            minutes = int((now - self.play_since) // 60) if self.play_since else 0
+            paused = " (paused)" if state["play_mode"] == "paused" else ""
+            idle = now - max(state["last_use"] or 0, self.play_since or 0) > 600
+            word, kind = ("In Play mode", "warn" if idle else "turn")
+            play_text = f"In Play mode{paused} for {minutes} min" + (", unused for 10+ min" if idle else "")
+        else:
+            word, kind = "Free", "ok"
+        if held and kind == "ok":
+            word, kind = "Leased", "turn"
+        self.editor_pill.set(word, kind)
+        self.chip_editor.set(f"Editor · {word}", kind)
+
         if holder:
             elapsed, limit = now - holder["since"], holder["limit"]
             worktree = Path(holder["worktree"]).name
-            row("running", f"{holder['client']} in {worktree} · {holder['tool']} · {span(elapsed)} of its "
-                           f"{span(limit)} limit (the broker stops it then)", elapsed / max(1, limit))
+            row("running", f"{holder['client']} in {worktree} is running {holder['tool']} · {span(elapsed)} of its "
+                           f"{span(limit)} limit", elapsed / max(1, limit))
         else:
-            row("running", "Nothing")
+            row("running")
         if held:
             left = max(0, held["expires"] - now)
             total = max(1, held["expires"] - held.get("granted", held["expires"] - 600))
-            row("lease", f"{held['holder']} · “{held['reason']}” · {span(left)} left", left / total, ui.ACCENT)
+            row("lease", f"Leased by {held['holder']} for “{held['reason']}” · {span(left)} left", left / total,
+                ui.ACCENT)
         else:
-            row("lease", "Not leased")
-        last_tool = (state["last_use_by"] or "").split()[-1:]  # "main read_console" -> read_console
-        row("used", f"{ago(state['last_use'], now)} · {last_tool[0]}" if state["last_use"] and last_tool
-            else ago(state["last_use"], now) if state["last_use"] else "No calls yet")
-        guard = state.get("guard")
-        if guard and now - guard.get("time", 0) < RECENT_SECONDS:
-            what = {"stop": "Stopped Play mode", "warn": "Warned it will stop Play mode"}.get(
-                guard.get("action"), "Turned run-in-background on")
-            reason = guard.get("reason", "").split(":")[0]
-            row("guard", f"{what} at {time.strftime('%H:%M', time.localtime(guard['time']))} ({reason})")
-        else:
-            row("guard", "Nothing in the last 6 hours")
+            row("lease")
+        if not state["reachable"] and not holder:
+            play_text = "Closed, busy or reloading."
+        row("play", play_text)
 
         broken = state.get("compile")
         if broken:
-            self.compile_pill.set("Broken", "error")
-            self.compile_headline.configure(text="The editor runs the last good build. Another chat's uncommitted "
-                                                 "file is the usual cause: leave it and tell whoever is editing it.")
+            row("compile", "Main doesn't compile. The editor runs the last good build; the usual cause is another "
+                           "chat's unfinished edit, so tell whoever is editing it.")
             files = state.get("compile_files") or []
-            self.compile_files.configure(text="\n".join(f"• {line}" for line in files[:6]) or broken)
-        elif state.get("compiled_at"):
-            self.compile_pill.set("Compiles", "ok")
-            self.compile_headline.configure(text=f"Last compile {ago(state['compiled_at'], now)} had no errors.")
-            self.compile_files.configure(text="")
+            row("files", "\n".join(f"• {line}" for line in files[:6]) or broken)
         else:
-            self.compile_pill.set("Unknown", "idle")
-            self.compile_headline.configure(text="No compile recorded yet.")
-            self.compile_files.configure(text="")
-        self.free_button.configure(state="normal" if (playing or held) and self.control_task is None else "disabled")
+            row("compile", f"Main compiles (checked {ago(state['compiled_at'], now)})" if state.get("compiled_at")
+                else "No compile recorded yet")
+            row("files")
+
+        last_tool = (state["last_use_by"] or "").split()[-1:]  # "main read_console" -> read_console
+        used = (f"Last used {ago(state['last_use'], now)} ({last_tool[0]})" if state["last_use"] and last_tool
+                else f"Last used {ago(state['last_use'], now)}" if state["last_use"] else "Not used yet")
+        guard = state.get("guard")
+        if guard and now - guard.get("time", 0) < RECENT_SECONDS:
+            what = {"stop": "the guard stopped Play mode", "warn": "the guard warned it will stop Play mode"}.get(
+                guard.get("action"), "the guard turned run-in-background on")
+            reason = guard.get("reason", "").split(":")[0]
+            used += f" · {time.strftime('%H:%M', time.localtime(guard['time']))} {what} ({reason})"
+        row("used", used)
+
+        can_free = (playing or held) and self.control_task is None
+        if can_free and not self.free_button.winfo_ismapped():
+            self.free_button.pack(side="right")
+        elif not can_free:
+            self.free_button.pack_forget()
+
+        if broken:
+            self.show_summary("editor", "Main doesn't compile", "error")
+        elif holder:
+            self.show_summary("editor", f"Editor in use by {holder['client']}", "working")
+        elif held:
+            self.show_summary("editor", f"Editor leased by {held['holder']}", "turn")
+        else:
+            self.show_summary("editor", {"Free": "Editor free", "Not answering": "Editor not answering",
+                                         "Compiling": "Editor compiling", "In Play mode": "Editor in Play mode"}[word],
+                              "warn" if kind in {"warn", "stopped"} else "ok")
 
     def all_chats(self):
         chats = []
@@ -365,6 +400,17 @@ class Dashboard:
             for chat in row["chats"]:
                 chats.append(dict(chat, worktree=row["name"], worktree_path=row["path"]))
         return chats
+
+    @staticmethod
+    def unity_text(chat, now):
+        """What the chat last did in Unity through the broker: 'running X', 'X · 4 min ago' or '—'."""
+        if chat.get("busy"):
+            text = f"running {chat.get('last_tool') or 'a tool'}"
+        elif chat.get("last_tool") and chat.get("last_call"):
+            text = f"{chat['last_tool']} · {ago(chat['last_call'], now)}"
+        else:
+            text = "—"
+        return text + (" · holds the lease" if chat["holds_lease"] else "")
 
     def fill_overview_chats(self):
         now = time.time()
@@ -374,31 +420,38 @@ class Dashboard:
                                      -chat["updated_at"]))
         self.chat_tree.delete(*self.chat_tree.get_children())
         for chat in chats:
-            detail = chat["detail"] + (" · holds the editor lease" if chat["holds_lease"] else "")
             self.chat_tree.insert("", "end", iid="ov:" + chat["id"], values=(
-                f"●  {chat['state']}", self.chat_name(chat), chat["worktree"], detail, ago(chat["updated_at"], now)),
-                tags=(ui.state_key(chat["state"]),))
+                f"●  {chat['state']}", self.chat_name(chat), chat["worktree"], self.unity_text(chat, now),
+                ago(chat["updated_at"], now)), tags=(ui.state_key(chat["state"]),))
         if chats:
             self.chat_empty.pack_forget()
         else:
             self.chat_empty.pack(anchor="w", pady=(ui.px(10), 0))
-        active = [chat for chat in chats if chat["state"] in ACTIVE_STATES]
-        self.chats_count.configure(text=f"{len(active)} active · {len(chats) - len(active)} stopped recently")
-        needs = sum(chat["state"] == "Needs you" for chat in chats)
-        working = sum(chat["state"].startswith("Working") for chat in chats)
+        counts = {}
+        for chat in chats:
+            word = "working" if chat["state"].startswith("Working") else chat["state"].lower()
+            counts[word] = counts.get(word, 0) + 1
+        self.chats_count.configure(text="  ·  ".join(f"{count} {word}" for word, count in counts.items()))
+        needs = counts.get("needs you", 0)
+        working = counts.get("working", 0)
         if needs:
             self.chip_chats.set(f"{needs} need{'s' if needs == 1 else ''} you", "needs")
-            self.rail.badge("worktrees", str(needs), "needs")
+            self.show_summary("chats", f"{needs} chat{'s' if needs > 1 else ''} need{'s' if needs == 1 else ''} you",
+                              "needs")
         elif working:
             self.chip_chats.set(f"{working} working", "working")
-            self.rail.badge("worktrees", str(working), "working")
+            self.show_summary("chats", f"Nothing needs you ({working} working)", "ok")
         else:
-            self.chip_chats.set(f"{len(active)} chats" if active else "No active chats", "idle")
-            self.rail.badge("worktrees", "")
+            self.chip_chats.set(f"{len(chats)} chats" if chats else "No active chats", "idle")
+            self.show_summary("chats", "Nothing needs you", "ok")
+        # The rail badge is for what needs you; how many are working is the chip's job.
+        self.rail.badge("worktrees", str(needs) if needs else "", "needs")
 
     @staticmethod
     def chat_name(chat):
-        """'Claude Code · 3f2a' or 'Codex · pid 4148': many chats share a client, so add a short id."""
+        """The chat's own title ('Road events in Core'), else 'Claude Code · 3f2a' or 'Codex · pid 4148'."""
+        if chat.get("title"):
+            return chat["title"]
         if chat["id"].startswith("pid:"):
             return f"{chat['label']} · pid {chat['id'][4:]}"
         return f"{chat['label']} · {chat['id'].split(':', 1)[-1][-4:]}"
@@ -434,7 +487,7 @@ class Dashboard:
 
         card = ui.Card(page, padding=ui.px(1))
         card.pack(fill="both", expand=True)
-        columns = (("#0", "Worktree / chat", 270, "w"), ("branch", "Branch, or what the chat is doing", 300, "w"),
+        columns = (("#0", "Worktree / chat", 270, "w"), ("branch", "Branch, or the chat's last Unity call", 300, "w"),
                    ("ai", "State", 150, "w"), ("last_seen", "Last activity", 120, "w"),
                    ("window", "Unity window", 110, "w"))
         frame, self.tree = ui.scrolled_tree(card, columns, stretch="branch")
@@ -528,8 +581,7 @@ class Dashboard:
                     continue
                 child = "chat:" + chat["id"]
                 children.discard(child)
-                detail = chat["detail"] + (" · holds the editor lease" if chat["holds_lease"] else "")
-                details = (detail, chat["state"], ago(chat["updated_at"], now), "")
+                details = (self.unity_text(chat, now), chat["state"], ago(chat["updated_at"], now), "")
                 tag = (ui.state_key(chat["state"]),)
                 if self.tree.exists(child):
                     self.tree.item(child, text=self.chat_name(chat), values=details, tags=tag)
@@ -541,7 +593,7 @@ class Dashboard:
         hidden = len(rows) - len(shown)
         self.worktree_count.configure(text=f"{len(shown)} shown" + (f" · {hidden} idle hidden" if hidden else ""))
         if first:
-            self.message.set(f"{len(rows)} worktrees. Needs you and Working sort to the top.")
+            self.message.set(f"Found {len(rows)} worktrees of {PROJECT_NAME}.")
         self.fill_overview_chats()
         self.selection_changed(quiet=True)
 
@@ -887,6 +939,14 @@ class Dashboard:
                                        font=(self.fonts["ui"], 10, "bold"))
         self.machine_banner.bind("<Configure>", lambda event: self.machine_banner.configure(
             wraplength=max(ui.px(300), event.width - ui.px(30))))
+        # First what can be started (and what limits it), then the cards, then every Unity process.
+        self.capacity = ttk.Label(page, text="", style="TLabel", font=(self.fonts["display"], 13),
+                                  wraplength=ui.px(900), justify="left")
+        self.capacity.pack(anchor="w", fill="x")
+        self.capacity_basis = ttk.Label(page, text="", style="Muted.TLabel", wraplength=ui.px(900), justify="left")
+        self.capacity_basis.pack(anchor="w", fill="x", pady=(ui.px(2), ui.px(12)))
+        for label in (self.capacity, self.capacity_basis):
+            label.bind("<Configure>", lambda event, label=label: label.configure(wraplength=event.width))
         top = self.machine_top = ttk.Frame(page)
         top.pack(fill="x")
         top.columnconfigure((0, 1, 2, 3), weight=1, uniform="machine")
@@ -905,10 +965,9 @@ class Dashboard:
                 meter.pack(fill="x", pady=(ui.px(3), ui.px(12)))
                 fields.append((label, meter))
             self.machine_cards[key] = (card, fields)
-        self.capacity = ttk.Label(page, text="", style="TLabel", font=(self.fonts["ui"], 11, "bold"),
-                                  wraplength=ui.px(900), justify="left")
-        self.capacity.pack(anchor="w", fill="x", pady=(ui.px(16), ui.px(8)))
-        self.capacity.bind("<Configure>", lambda event: self.capacity.configure(wraplength=event.width))
+        self.gpu_note = ttk.Label(page, text="", style="Muted.TLabel", wraplength=ui.px(900), justify="left")
+        self.gpu_note.pack(anchor="w", fill="x", pady=(ui.px(8), ui.px(12)))
+        self.gpu_note.bind("<Configure>", lambda event: self.gpu_note.configure(wraplength=event.width))
         # The footer is packed before the table so the table, not the footer, gives way when the window is short.
         footer = ttk.Frame(page)
         footer.pack(side="bottom", fill="x", pady=(ui.px(8), 0))
@@ -948,14 +1007,10 @@ class Dashboard:
             meter = ui.Meter(card, height=10)
             meter.pack(fill="x", pady=(ui.px(3), ui.px(12)))
             fields.append((label, meter))
-        note = ttk.Label(card, text="", style="CardMuted.TLabel", justify="left")
-        note.pack(anchor="w", fill="x")
-        users = ttk.Label(card, text="", style="Value.TLabel", justify="left")
-        users.pack(anchor="w", fill="x", pady=(ui.px(6), 0))
-        for label in (note, users):
-            label.bind("<Configure>", lambda event, label=label: label.configure(
-                wraplength=max(ui.px(120), event.width)))
-        self.gpu_users[key] = (note, users)
+        users = ttk.Label(card, text="", style="CardMuted.TLabel", justify="left")
+        users.pack(anchor="w", fill="x")
+        users.bind("<Configure>", lambda event: users.configure(wraplength=max(ui.px(120), event.width)))
+        self.gpu_users[key] = users
         self.machine_cards[key] = (card, fields)
 
     def poll_performance(self):
@@ -973,7 +1028,7 @@ class Dashboard:
         try:
             self.render_performance(self.performance_future.result())
         except Exception as error:  # noqa: BLE001
-            self.room_line.configure(text=f"Memory sample failed: {error}")
+            self.room_line.configure(text=f"Memory sample failed: {error}", foreground=ui.STATES["error"][0])
         self.performance_future = None
         self.root.after(5000, self.poll_performance)
 
@@ -982,7 +1037,7 @@ class Dashboard:
         used = total - free
         low = free < 2.0
         ram_colour = ui.BAD if low else ui.WARN if free < 4.0 else ui.GOOD
-        ram_text = f"RAM  {used:.1f} of {total:.1f} GiB  ·  {free:.2f} GiB free"
+        ram_text = f"RAM  {used:.1f} of {total:.1f} GiB  ·  {free:.1f} GiB free"
         from performance import describe
 
         words = describe(sample)
@@ -991,46 +1046,39 @@ class Dashboard:
         cpu = sample.get("cpu")
         cpu_text = (f"CPU  {cpu:.0f}% of {sample['logical_cpus']} logical processors" if cpu is not None
                     else "CPU  measuring…")
-        meters = [("cpu", cpu_text, (cpu or 0) / 100, None), ("ram", ram_text, used / max(1, total), ram_colour),
-                  ("commit", commit_text, commit_fraction, None)]
-        for index, adapter in enumerate(sample["gpus"]):
-            usage = adapter["usage"] or {}
-            name = adapter["name"].replace("AMD Radeon(TM) ", "Radeon ")
-            for field, title, capacity in (("Dedicated Usage", "dedicated", "dedicated_max"),
-                                           ("Shared Usage", "shared", "shared_max")):
-                value, capacity_bytes = usage.get(field), adapter[capacity]
-                reading = f"{value / GIB:.2f}" if value is not None else "unavailable"
-                text = f"{name} · {reading} of {capacity_bytes / GIB:.2f} GiB {title}"
-                meters.append((f"gpu{index}_{title}", text, (value or 0) / max(1, capacity_bytes), None))
-        shown = set()
-        for key, text, fraction, colour in meters:
-            if key not in self.overview_meters:
-                row = ttk.Frame(self.room_line.master, style="Card.TFrame")
-                label = ttk.Label(row, text="", style="CardMuted.TLabel", justify="left", wraplength=ui.px(360))
-                label.pack(anchor="w")
-                meter = ui.Meter(row, height=8)
-                meter.pack(fill="x", pady=(ui.px(3), ui.px(10)))
-                self.overview_meters[key] = (row, label, meter)
-            row, label, meter = self.overview_meters[key]
-            label.configure(text=text)
-            meter.set(fraction, colour)
-            if not row.winfo_ismapped():
-                row.pack(fill="x", before=self.room_line)
-            shown.add(key)
-        for key, (row, _, _) in self.overview_meters.items():
-            if key not in shown:
+
+        # Overview: what can be started, RAM, reserved memory and the discrete GPU (the one with the most VRAM).
+        room_level = words.get("room_level", "ok")
+        self.room_line.configure(text=words["room_short"], foreground=ui.STATES[room_level][0])
+        # The summary already says it; the card repeats it only when it is a warning.
+        if room_level == "ok":
+            self.room_line.pack_forget()
+        elif not self.room_line.winfo_ismapped():
+            self.room_line.pack(anchor="w", pady=(0, ui.px(8)), before=self.overview_meters["ram"][0])
+        self.show_summary("room", words["room_short"], room_level)
+        overview = {"ram": (ram_text, used / max(1, total), ram_colour), "commit": (commit_text, commit_fraction, None)}
+        gpus = sample["gpus"]
+        discrete = max(gpus, key=lambda adapter: adapter["dedicated_max"], default=None)
+        if discrete and (discrete["usage"] or {}).get("Dedicated Usage") is not None:
+            value, capacity_bytes = discrete["usage"]["Dedicated Usage"], discrete["dedicated_max"]
+            overview["gpu"] = (f"{discrete['name'].replace('AMD Radeon(TM) ', 'Radeon ')} video memory  "
+                               f"{value / GIB:.1f} of {capacity_bytes / GIB:.1f} GiB", value / max(1, capacity_bytes), None)
+        for key, (row, label, meter) in self.overview_meters.items():
+            if key in overview:
+                text, fraction, colour = overview[key]
+                label.configure(text=text)
+                meter.set(fraction, colour)
+                row.pack(fill="x")
+            else:
                 row.pack_forget()
-        capacity = words["capacity"]
-        self.room_line.configure(text=words["room_short"])
         banners = words["banners"]
         worst = "error" if any(level == "error" for level, _ in banners) else "warn" if banners else "ok"
-        if banners:
-            # The Overview card shows the most serious one; the Machine page shows them all.
-            level, message = next((item for item in banners if item[0] == "error"), banners[0])
-            self.machine_warning.configure(text=message, style="Error.TLabel")
-            if not self.machine_warning.winfo_ismapped():
-                self.machine_warning.pack(anchor="w", fill="x", pady=(0, ui.px(10)),
-                                          before=self.overview_meters["ram"][0])
+        # Overview shows only a problem that stops work (low memory, reserved memory nearly full, a full drive);
+        # amber notes such as a grown page file stay on the Machine page.
+        serious = next((message for level, message in banners if level == "error"), None)
+        if serious:
+            self.machine_warning.configure(text=serious)
+            self.machine_warning.pack(anchor="w", fill="x", pady=(0, ui.px(8)), after=self.room_line)
         else:
             self.machine_warning.pack_forget()
         ram_level = "error" if low else "warn" if free < 4.0 else "ok"
@@ -1066,7 +1114,9 @@ class Dashboard:
                 card.outer.grid_remove()
                 continue
             adapter = sample["gpus"][index]
-            card.title.configure(text=adapter["name"].replace("AMD Radeon(TM) ", "Radeon "))
+            gpu_words = words["gpus"][index]
+            card.title.configure(text=adapter["name"].replace("AMD Radeon(TM) ", "Radeon ")
+                                 + ("  (integrated)" if gpu_words.get("integrated") else ""))
             usage = adapter["usage"] or {}
             for (label, meter), field, title, capacity_bytes in zip(
                     fields, ("Dedicated Usage", "Shared Usage"), ("Dedicated", "Shared"),
@@ -1074,34 +1124,37 @@ class Dashboard:
                 value = usage.get(field)
                 label.configure(text=f"{title}  {value / GIB:.2f} of {capacity_bytes / GIB:.2f} GiB" if value is not None
                                 else f"{title}  —")
-                meter.set((value or 0) / max(1, capacity_bytes))
-            gpu_words = words["gpus"][index]
+                # An integrated GPU's "dedicated" is a small carve-out that is always nearly full: not a warning.
+                meter.set((value or 0) / max(1, capacity_bytes), ui.FAINT if gpu_words.get("integrated") else None)
             card.outer.grid()
-            note, users = self.gpu_users[f"gpu{index}"]
-            note.configure(text=gpu_words["memory_note"])
-            users.configure(text=chr(10).join(gpu_words["users"]) or "No process memory counters available")
+            users = self.gpu_users[f"gpu{index}"]
+            # One line per process and only the biggest few, so the Unity process table below keeps its room.
+            listed = [line.replace("\n  ", "  ") for line in gpu_words["users"] if not line.startswith("+")]
+            more = len(adapter.get("users") or []) - min(len(listed), GPU_USERS_ON_CARD)
+            lines = listed[:GPU_USERS_ON_CARD] + ([f"+{more} more processes"] if more > 0 else [])
+            users.configure(text="\n".join(lines) or "No process memory counters available")
+        # The caveat is the same for every GPU, so it is said once under the cards.
+        # performance.describe_gpu's caveat in one line: nothing here proves where a model's memory lives.
+        self.gpu_note.configure(text="GPU process figures can overlap, so don't add them up. Shared is system RAM the "
+                                     "GPU may use; it doesn't show whether a model spilled out of video memory "
+                                     "(unverified)." if words["gpus"] else "")
         if banners:
             fg, bg = ui.STATES[worst]
             self.machine_banner.configure(text="\n".join(message for _, message in banners),
                                           foreground=fg, background=bg)
-            self.machine_banner.pack(fill="x", pady=(0, ui.px(12)), before=self.machine_top)
+            self.machine_banner.pack(fill="x", pady=(0, ui.px(12)), before=self.capacity)
         else:
             self.machine_banner.pack_forget()
-        self.capacity.configure(text=capacity)
+        headline, _, basis = words["capacity"].partition("\n")
+        self.capacity.configure(text=headline, foreground=ui.STATES[room_level][0])
+        self.capacity_basis.configure(text=basis)
         self.consumers.configure(text=words["consumers"])
         if words["helpers"]:
             self.helper_warning.configure(text=words["helpers"])
             if not self.helper_warning.winfo_ismapped():
-                self.helper_warning.pack(anchor="w", pady=(ui.px(6), 0))
+                self.helper_warning.pack(anchor="w", fill="x", pady=(ui.px(6), 0))
         else:
             self.helper_warning.pack_forget()
-        lines = [f"{item['kind']}  ·  {Path(item['name']).name or item['name']}  ·  "
-                 f"{item.get('commit', item['ram']) / GIB:.1f} GiB reserved, {item['ram'] / GIB:.1f} in RAM"
-                 + ("  · not a worktree" if item.get("note") == "not a worktree"
-                    else f"  ({item['note']})" if item.get("note") else "")
-                 for item in sorted(sample["targets"], key=lambda item: -item.get("commit", item["ram"]))[:5]]
-        self.unity_list.configure(text=chr(10).join(["Unity processes", *lines]) if lines
-                                  else "No Unity editor or player is running.")
         self.last_sample = sample
         self.fill_performance_table()
 
@@ -1199,7 +1252,7 @@ class Dashboard:
                 self.editor = self.editor_future.result()
                 self.show_editor()
             except Exception as error:  # noqa: BLE001
-                self.editor_headline.configure(text=f"Couldn't read the editor: {error}")
+                self.editor_rows["play"][0].configure(text=f"Couldn't read the editor: {error}")
             self.editor_future = None
             self.editor_until = time.monotonic() + 5
         self.root.after(250, self.poll_editor)
