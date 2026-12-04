@@ -56,7 +56,9 @@ one, from the main checkout or a worktree (the UI tools use the same editor).
 `turn_end.py`, called from the session hook on a chat's Stop, Interrupt and SessionEnd events, frees what that chat
 holds as soon as it stops working: its editor lease ends (and Play mode stops if it held the lease and the editor is
 playing), and its players' watchdogs stop them within ~3 s ([Players: Stopping](players.md#stopping)). Claude Code has no
-interrupt hook, so a turn the user stops with Esc falls back to the time limits. A permission
+interrupt hook; a turn the user stops with Esc is freed when the next message arrives (UserPromptSubmit: the session was
+still Working and the transcript ends with Claude Code's "[Request interrupted by user" marker; `shell_edits.py`). A
+message sent mid-turn has no marker and frees nothing. A permission
 prompt or question (Notification, "Needs you") is mid-task and frees nothing. The chat's broker is found through the
 chat's own client process, the nearest ancestor named `claude.exe`, `codex.exe` or `node.exe` above both the hook and
 the broker; the Claude desktop app is also `claude.exe` but sits further up, so it never ties chats together. Without
