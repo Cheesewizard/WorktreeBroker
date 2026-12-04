@@ -263,3 +263,113 @@ def test_a_player_without_pipeline_says_how_to_fix_it(running_player):
     path.write_text(json.dumps({**running_player, "pipeline": False, "note": "make a development build"}), encoding="utf-8")
     with pytest.raises(RuntimeError, match="development build"):
         players.command("runtime status")
+
+
+# --- Automatic stop (watchdog) ---------------------------------------------------------------------------------------
+
+def test_a_player_whose_chat_closed_is_stopped():
+    info = {"owner": {"pid": 1, "started": 0}}
+    assert "closed" in players.stop_reason(info, last_use=100, now=101, owner_alive=False, idle_seconds=600)
+
+
+def test_an_idle_player_is_stopped_and_a_used_one_is_kept():
+    info = {"owner": {"pid": 1, "started": 0}}
+    assert players.stop_reason(info, last_use=0, now=599, owner_alive=True, idle_seconds=600) is None
+    assert "10 minutes" in players.stop_reason(info, last_use=0, now=600, owner_alive=True, idle_seconds=600)
+
+
+def test_idle_stop_can_be_turned_off():
+    info = {"owner": {"pid": 1, "started": 0}}
+    assert players.stop_reason(info, last_use=0, now=10 ** 9, owner_alive=True, idle_seconds=0) is None
+
+
+def test_a_player_from_an_older_broker_has_no_owner_and_only_idles_out():
+    assert players.stop_reason({}, last_use=0, now=10, owner_alive=False, idle_seconds=600) is None
+    assert players.stop_reason({}, last_use=0, now=600, owner_alive=False, idle_seconds=600) is not None
+
+
+def test_commands_count_as_use(running_player):
+    last_use = players.RUNS / running_player["run_id"] / players.LAST_USE
+    assert not last_use.exists()
+    players.command("runtime status", run_id=running_player["run_id"])
+    assert last_use.exists()
+
+
+def test_watchdog_stops_an_idle_player_and_says_why(running_player, monkeypatch):
+    stopped = {}
+
+    def fake_stop(run_id=None, reason=None):
+        stopped["reason"] = reason
+        (players.RUNS / run_id / "stopped.json").write_text(json.dumps({"reason": reason}), encoding="utf-8")
+
+    monkeypatch.setattr(players, "stop", fake_stop)
+    monkeypatch.setattr(players, "IDLE_SECONDS", 600)
+    run_id = running_player["run_id"]
+    assert players.watch_once(run_id, now=running_player["started"] + 10) is None
+    assert players.watch_once(run_id, now=running_player["started"] + 601).startswith("stopped")
+    assert "automatically" in stopped["reason"]
+
+    monkeypatch.setattr(players, "_alive", lambda info: False)
+    with pytest.raises(RuntimeError, match="automatically"):
+        players.command("runtime status", run_id=run_id)
+    assert players.watch_once(run_id) == "gone"
+
+
+def test_adopt_gives_unwatched_players_a_watchdog(running_player, monkeypatch):
+    started = []
+    monkeypatch.setattr(players, "_start_watchdog", lambda run_id: started.append(run_id))
+    assert players.adopt_orphans() == [running_player["run_id"]]
+    monkeypatch.setattr(players, "_watchdog_alive", lambda run_id: True)
+    assert players.adopt_orphans() == []
+
+
+# --- Turn end (turn_end.py) ------------------------------------------------------------------------------------------
+
+import turn_end
+
+
+def test_a_finished_turn_stops_the_player_unless_used_since():
+    info = {"owner": {"pid": 1, "started": 0}}
+    assert "finished its turn" in players.stop_reason(info, last_use=100, now=105, owner_alive=True, turn_ended=101)
+    assert players.stop_reason(info, last_use=102, now=105, owner_alive=True, turn_ended=101) is None
+
+
+def test_keep_survives_turn_end_and_idle_but_not_a_closed_chat():
+    info = {"owner": {"pid": 1, "started": 0}, "keep": True}
+    assert players.stop_reason(info, last_use=0, now=10 ** 6, owner_alive=True, turn_ended=5) is None
+    assert players.stop_reason(info, last_use=0, now=1, owner_alive=False) is not None
+
+
+def test_the_chat_sets_its_own_idle_limit():
+    info = {"owner": {"pid": 1, "started": 0}, "idle_minutes": 2}
+    assert players.stop_reason(info, last_use=0, now=119, owner_alive=True) is None
+    assert "2 minutes" in players.stop_reason(info, last_use=0, now=120, owner_alive=True)
+
+
+def test_a_hook_finds_only_its_own_chats_broker():
+    desktop, chat_a, chat_b, chat_c = 50, 10, 20, 30  # the desktop app is claude.exe too
+    names = {desktop: "claude.exe", chat_a: "claude.exe", chat_b: "claude.exe", chat_c: "claude.exe", 99: "uv.exe",
+             70: "python.exe", 71: "bash.exe"}
+    servers = [{"pid": 1, "ancestors": [chat_a, desktop]}, {"pid": 2, "ancestors": [chat_b, desktop]},
+               {"pid": 3, "ancestors": [99, chat_a, desktop]}]  # launched through uv under chat A
+    assert [s["pid"] for s in turn_end.brokers_for([70, 71, chat_a, desktop], servers, names)] == [1, 3]
+    # a chat with no broker of its own must not reach the others through the desktop app
+    assert turn_end.brokers_for([70, chat_c, desktop], servers, names) == []
+    assert turn_end.brokers_for([70, 71], servers, names) == []
+
+
+def test_finish_releases_the_lease_and_marks_the_turn(tmp_path, monkeypatch):
+    import presence
+
+    monkeypatch.setattr(turn_end, "TURNS", tmp_path / "turns")
+    monkeypatch.setattr(lease, "FILE", tmp_path / "lease.json")
+    monkeypatch.setattr(lease, "GUARD", tmp_path / "lease.lock")
+    monkeypatch.setattr(presence, "live", lambda: [{"pid": 4242, "ancestors": [10, 50]}])
+    names = {10: "claude.exe", 11: "claude.exe", 50: "claude.exe"}
+    real = turn_end.brokers_for
+    monkeypatch.setattr(turn_end, "brokers_for", lambda hook, servers: real(hook, servers, names))
+    lease.acquire("chat A", tmp_path, "test", 5, pid=4242)
+    assert turn_end.finish([70, 10, 50], now=123.0, stop_play_mode=False) == [{"broker": 4242, "lease_released": True}]
+    assert lease._read() is None
+    assert turn_end.turn_ended_at(4242) == 123.0
+    assert turn_end.finish([70, 11, 51], stop_play_mode=False) == []

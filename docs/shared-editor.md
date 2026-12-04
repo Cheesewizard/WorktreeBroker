@@ -49,6 +49,19 @@ one, from the main checkout or a worktree (the UI tools use the same editor).
   call running. Each of the holder's editor calls marks the lease used at its start and end (`lease.touch()` in
   `editor_turn`). The "leased by" message says how long until it lapses if the holder stays idle. This frees the editor
   when a chat finishes without calling `editor_release`. Restart running brokers after updating the broker.
+- It ends the moment its chat's turn ends (below), so a finished chat never makes the next one wait.
+
+## Turn end frees the editor and players
+
+`turn_end.py`, called from the session hook on a chat's Stop, Interrupt and SessionEnd events, frees what that chat
+holds as soon as it stops working: its editor lease ends (and Play mode stops if it held the lease and the editor is
+playing), and its players' watchdogs stop them within ~3 s ([Players: Stopping](players.md#stopping)). Claude Code has no
+interrupt hook, so a turn the user stops with Esc falls back to the time limits. A permission
+prompt or question (Notification, "Needs you") is mid-task and frees nothing. The chat's broker is found through the
+chat's own client process, the nearest ancestor named `claude.exe`, `codex.exe` or `node.exe` above both the hook and
+the broker; the Claude desktop app is also `claude.exe` but sits further up, so it never ties chats together. Without
+hooks (other MCP clients), only the time limits the chat set apply. Claude Code gets the hooks from `install.py`; Codex
+worktrees from `install_session_hooks.py`.
 - The dashboard shows the holder on the main editor line, and **Free the editor** ends any lease.
 
 Use it for multi-step Play mode work. Single calls don't need it.

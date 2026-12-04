@@ -368,7 +368,8 @@ def lease_tools():
              "Reserve Main Unity for a multi-step job (enter Play mode, step, capture...) so no other chat's calls run "
              "in between. Call again to renew. Each grant lasts 1-20 minutes (default 5); 30 minutes in a row at most. "
              "Other chats wait, then get told who holds it and until when. Release it with editor_release as soon as "
-             "you are done. The lease ends by itself when it runs out, when this chat closes, or when this chat makes no "
+             "you are done. The lease ends by itself when this chat's turn ends, when it runs out, when this chat closes, "
+             "or when this chat makes no "
              f"editor call for {lease.IDLE_SECONDS / 60:g} minutes, or {lease.CAPTURE_IDLE_SECONDS:g} seconds after a capture.",
              {"type": "object", "properties": {
                  "minutes": {"type": "number", "minimum": 1, "maximum": lease.MAX_GRANT_MINUTES},
@@ -471,8 +472,10 @@ def player_tools():
              "For UI iteration, especially while another chat owns the editor: launch a separate model-free "
              "development player from the shared preview cache. If no cached build exists, queues one build "
              "for all sessions and returns build_id. Retry after build_status succeeds. Set refresh=true to queue "
-             "a new build from Main. Pass the returned run_id to player_command for runtime edits and simulation.",
-             {"type": "object", "properties": {"refresh": {"type": "boolean"}}, "additionalProperties": False}),
+             "a new build from Main. Pass the returned run_id to player_command for runtime edits and simulation. "
+             "The player stops when this chat's turn ends (keep=true leaves it open for the user).",
+             {"type": "object", "properties": {"refresh": {"type": "boolean"}, **players.LIFETIME},
+              "additionalProperties": False}),
         tool("player_start",
              "Launch a built development player and connect to its Unity Pipeline server (docs/players.md). Needs a "
              "development build made with Pipeline's 'Enable in Development & Profiled Builds' on. Returns a run_id for "
@@ -507,7 +510,8 @@ async def call_player_tool(name, arguments, root):
             return build
         spec = PROJECT["preview"]
         run = await asyncio.to_thread(players.start, build["output"], preset=spec.get("preset"),
-                                      arguments=spec.get("arguments", ()), started_by=requester, worktree=root, preview=True)
+                                      arguments=spec.get("arguments", ()), started_by=requester, worktree=root, preview=True,
+                                      idle_minutes=arguments.get("idle_minutes"), keep=arguments.get("keep", False))
         return {**build, **run, "source": "Cached main-checkout build. Saved edits require a compatible runtime "
                                          "command or a refreshed build."}
     if name == "player_start":
@@ -1100,6 +1104,8 @@ async def main():
         import housekeeping
         import threading
         threading.Thread(target=lambda: _quietly(housekeeping.run), daemon=True).start()
+        # Players left without a watchdog (from older brokers, or one that died) get one, so they stop when idle.
+        threading.Thread(target=lambda: _quietly(players.adopt_orphans), daemon=True).start()
     if route["kind"] == "player":
         if args.start_bot:
             print(json.dumps(start_match(root, route, HERE / ".runs" / route["name"])))

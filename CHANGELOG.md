@@ -17,6 +17,12 @@ Worktree Broker for Unity.
   `[CliGroupCommand]` commands. See `docs/players.md`.
 - Players outlive the broker: a player started by `player_start` can keep running after the chat or broker that started it
   closes. Its run record says whether it does.
+- Turn end frees everything: when a chat's turn ends (Stop, Interrupt or SessionEnd hook), its editor lease ends at once
+  (Play mode stops if it held the lease) and its players stop within ~3 s, so the next chat never waits on a finished
+  one. Each player has a watchdog that also stops it when its chat closes, or after the idle limit the chat set
+  (`idle_minutes` on `player_start`/`preview_start`, else `player.idle_minutes`, default 10) as a safety net for a chat
+  that breaks. `keep: true` leaves a player open for the user. Before this, players left behind by chats that forgot
+  `player_stop` used CPU and kept the machine from sleeping. See `docs/shared-editor.md#turn-end-frees-the-editor-and-players`.
 - Tested with `com.unity.pipeline` 1.0.0 (0.10 also worked).
 - Machine page measures what fills memory and the disk: reserved memory (private commit) next to the working set for every
   Unity row and the largest process groups, sorted by reserved; the page file's size, use, peak and sizing; free space on

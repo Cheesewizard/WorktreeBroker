@@ -138,7 +138,22 @@ The existing `player` keys (`executable`, `arguments`, `host_arguments`, `ready_
 ### Stopping
 
 `player_stop` sends `runtime quit`, waits 10 s for the process to exit, and ends it if it is still running. The result's
-`how` says whether it quit through Pipeline or was terminated.
+`how` says whether it quit through Pipeline or was terminated. Call it when you are done; the watchdog is a safety net.
+
+**Automatic stop.** `player_start` and `preview_start` also start a hidden watchdog (`python players.py --watch <run id>`),
+launched outside the broker's job like the player. Every 3 s it stops the player (the same way as `player_stop`) when:
+
+- the chat that started it **finished its turn** (its Stop, Interrupt or SessionEnd hook ran, see
+  [Turn end](shared-editor.md#turn-end-frees-the-editor-and-players)) and hasn't used the player since; or
+- the broker that started it has exited, which means its chat closed; or
+- as a safety net for a chat that breaks without its hooks: no `player_command`/`player_capture` for the idle limit. The
+  chat sets it with `idle_minutes` (1-120) on `player_start`/`preview_start`; otherwise `player.idle_minutes` in
+  `project.json` (default 10; `0` turns this check off).
+
+`keep: true` on `player_start`/`preview_start` skips the turn-end and idle stops, for a player left open for the user to
+play; it still stops when its chat closes. The watchdog writes the reason to `stopped.json` in the run folder, and
+`player_command` on that run quotes it. A broker adopts, at start, every running player without a live watchdog (from
+an older broker, or whose watchdog died); such players have no recorded owner, so only the idle check applies.
 
 ### Security
 
