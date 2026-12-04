@@ -1,0 +1,66 @@
+---
+name: worktree-broker
+description: How to share one Unity editor, players and a git checkout with other AI chats through the Worktree Broker, and how to get out of its edge cases cleanly. Use before any editor lease, player, preview or commit work in a project that has the broker, and whenever a broker tool refuses, waits, or reports a lease, a stopped player or another chat's edits.
+---
+
+# Working through the Worktree Broker
+
+Several chats share one checkout, one Unity editor and one machine. The broker keeps them from blocking or overwriting
+each other, and frees what a chat holds when its turn ends. Your job: hold things only while you use them, and when a
+tool refuses, resolve it the way below instead of working around it.
+
+Call `worktree_capabilities` first in a session. Never use raw Unity MCP tools, even if the broker is down: stop and tell
+the user what the broker said.
+
+## Hold things only while you use them
+
+- **Editor lease.** Take `editor_lease` only for multi-step editor work (enter Play mode, step, capture), with `minutes`
+  sized to the job (1-20). `editor_release` the moment the last step returns. Single editor calls don't need a lease.
+- **Players.** Prefer `preview_start` / `player_start` over the shared editor for runtime checks. Keep the `run_id`.
+  `player_stop` it when you have your evidence, on failure paths too. Pass `idle_minutes` only if your gaps between
+  player calls are longer than 10 minutes. Pass `keep: true` only when the user asked to have the player left open.
+- **Turn end.** When your turn ends, the broker ends your lease (and Play mode, if you held the lease) and stops your
+  players within ~3 s. So don't plan to reuse a player in your next turn; start a new one. A turn the user stops with
+  Esc is freed when their next message arrives.
+- **Processes.** Leave no test, build or watcher running when you finish. `dotnet test` with `-nodeReuse:false`.
+
+## When a tool refuses or waits
+
+| What you see | What it means | Do this |
+| --- | --- | --- |
+| "Main editor is leased by X (reason), until HH:MM" | Another chat is mid-job in the editor | Use `preview_start` for runtime/UI checks. For editor-only work, wait: the lease ends when X's turn ends, at its expiry, or after its idle limit. Don't ask the user to free it unless X has held it past its reason. |
+| "held the editor for 30 minutes in a row" | Your lease chain hit the cap | Wait the 60 s cooldown so others get a turn, then lease again if still needed. |
+| `player_command`: "no longer running: stopped automatically: ..." | The watchdog stopped it (turn end, idle limit, or chat closed) | Start a new player. If it was idle-stopped mid-task, pass a larger `idle_minutes` next time. |
+| "No regular player is running" | No run_id given and no non-preview player | Pass the `run_id` from `preview_start`. |
+| A broker tool behaves like its docs describe older behaviour | Your chat's broker process started before the broker was updated | Tell the user the chat needs restarting to load the new broker; don't patch around it. |
+| Compile errors from files you didn't touch | Another chat's work in progress (`editor_compile_status` names it) | Don't fix it without asking the user. Use a preview build for your own check, or wait. |
+
+## Committing in a shared checkout
+
+Always commit with the broker's committer (`commit_paths`, or
+`python <broker>/commit.py -m "..." -- <paths>` run from the repository root), naming only your files. Ask the user
+before committing; never push without being asked.
+
+**"Another chat has uncommitted edits in these files"** means a named file was also edited by another chat since its
+last commit, and a whole-file commit would take that chat's unfinished work. Resolve it:
+
+1. `git diff -- <file>` and find your hunks. If yours and theirs share one hunk, `git diff -U1` (or `-U0`) splits them
+   finer.
+2. Write only your hunks to a patch file in your scratch folder (keep the `diff --git`/`---`/`+++` header, delete the
+   other hunks whole).
+3. Commit with `--patch <file>` (`commit_paths`: `patch`, `paths: []`), plus any other whole files of yours in `paths`.
+   The result's `left_uncommitted` lists files where the other chat's lines stay on disk for it.
+4. Only use `--include-others` when taking their lines is deliberate: the other chat asked you to, or it is gone and the
+   user agreed. Say so in the commit message.
+
+If you find your own earlier work already inside another chat's commit (it committed a shared file whole), nothing is
+lost: tell the user which commit holds it, and commit only what is left.
+
+The guard sees Edit/Write edits and files your shell commands changed (it may name "a shell command"). It doesn't see
+edits made by background commands that finished after their call returned, or by other programs, so check a shared
+file's diff for lines you didn't write before committing it whole.
+
+## Submodules
+
+Commit inside a submodule from its own folder (`cd <submodule> && python commit.py -C . -m "..." -- <paths>`), because
+paths resolve from the current folder, then commit the pointer in the parent repository.

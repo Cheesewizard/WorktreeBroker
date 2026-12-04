@@ -421,16 +421,39 @@ VERIFY_TOOLS = {"verify", "verify_status"}
 FRESHNESS_TOOLS = {"worktree_freshness", "worktree_update"}
 
 
+# Sent to every MCP client at connect (the initialize result's `instructions`), so any chat that uses the broker gets
+# the core rules with no install step. Keep it short: it sits in every connected chat's context. The full guide is the
+# worktree-broker skill (skills/worktree-broker/SKILL.md), installed for Claude Code and Codex by install.py.
+INSTRUCTIONS = """Worktree Broker: several AI chats share this checkout, one Unity editor and one machine.
+- Call worktree_capabilities first. Never use direct Unity MCP tools; if the broker fails, stop and tell the user.
+- Hold things only while you use them. editor_lease only for multi-step editor work, editor_release the moment it is
+  done. Prefer preview_start/player_start for runtime checks; player_stop when you have your evidence. When your turn
+  ends the broker ends your lease and stops your players; pass keep=true only if the user wants a player left open.
+- "Main editor is leased by X": use preview_start, or wait (it ends at X's turn end, expiry or idle limit).
+  "stopped automatically" on a player: start a new one. Another chat's compile errors: don't fix them unasked.
+- Commit with commit_paths (or commit.py) naming only your files; ask the user first; never push unasked. If it refuses
+  a file another chat also edited, commit only your hunks: git diff -- <file>, keep your hunks in a patch, then
+  commit_paths with patch (paths may be empty). include_others only when taking their lines is deliberate.
+- Leave no test, build or player running when you finish.
+If the worktree-broker skill is available, load it for the details."""
+
+
 def commit_tools():
     return [tool("commit_paths",
                  "Commit ONLY these paths in this checkout, safely while other chats share it: one commit at a time, built "
                  "in a private index (another chat's staged files are never included or unstaged), HEAD moved by "
                  "compare-and-swap. Ask the user before committing. Never commits everything; never pushes.",
                  {"type": "object", "properties": {
-                     "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1,
-                               "description": "Files or folders, relative to the checkout root."},
+                     "paths": {"type": "array", "items": {"type": "string"},
+                               "description": "Files or folders, relative to the checkout root. A file another "
+                                              "chat edited since its last commit is refused, naming that chat."},
                      "message": {"type": "string"},
                      "dry_run": {"type": "boolean"},
+                     "patch": {"type": "string", "description": "Absolute path of a patch (git diff output) whose hunks "
+                                                                "are committed exactly; for a file another chat also edited. "
+                                                                "paths may then be empty."},
+                     "include_others": {"type": "boolean", "description": "Commit named files even though another chat "
+                                                                          "has uncommitted edits in them (deliberate only)."},
                  }, "required": ["paths", "message"], "additionalProperties": False})]
 
 
@@ -625,7 +648,7 @@ SYNC_TOOLS = {
 
 
 def create_source_server(root, route):
-    server = Server(f"{MCP_SERVER}-source")
+    server = Server(f"{MCP_SERVER}-source", instructions=INSTRUCTIONS)
 
     @server.list_tools()
     async def list_tools():
@@ -659,7 +682,8 @@ def create_source_server(root, route):
             return await asyncio.to_thread(compile_report)
         if name == "commit_paths":
             return await asyncio.to_thread(commit_tool.commit, root, arguments["paths"], arguments["message"],
-                                           arguments.get("dry_run", False))
+                                           arguments.get("dry_run", False), (), arguments.get("patch"),
+                                           arguments.get("include_others", False))
         if name in VERIFY_TOOLS:
             result = await call_verify_tool(name, arguments, root)
             return await asyncio.to_thread(with_drift_note, result, root)
@@ -704,7 +728,7 @@ def apply_preview_patch(root, runs, run_id, source, artwork):
 
 
 def create_player_server(root, route):
-    server = Server(f"{MCP_SERVER}-player")
+    server = Server(f"{MCP_SERVER}-player", instructions=INSTRUCTIONS)
     runs = HERE / ".runs" / route["name"]
 
     @server.list_tools()
@@ -836,7 +860,7 @@ def launch_match(root, route, runs):
 
 
 def create_editor_server(upstream, root, route):
-    server = Server(f"{MCP_SERVER}-editor")
+    server = Server(f"{MCP_SERVER}-editor", instructions=INSTRUCTIONS)
     lock_path = HERE / ".runs" / route["name"] / "editor.lock"
 
     @server.list_tools()
@@ -894,7 +918,8 @@ def create_editor_server(upstream, root, route):
             return await asyncio.to_thread(compile_report)
         if name == "commit_paths":
             return await asyncio.to_thread(commit_tool.commit, root, arguments["paths"], arguments["message"],
-                                           arguments.get("dry_run", False))
+                                           arguments.get("dry_run", False), (), arguments.get("patch"),
+                                           arguments.get("include_others", False))
         if name in VERIFY_TOOLS:
             return await call_verify_tool(name, arguments, root)
         if name in BUILD_TOOLS:

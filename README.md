@@ -94,10 +94,13 @@ where this folder sits, and never needs editing by hand. Run it with the Python 
    `routes.json` the broker works out the same main route by itself, and without `project.json` it runs with defaults.
 4. Register the broker with your chats. Both commands point at the **main checkout's** copy of `broker.py`, so every
    worktree runs the same broker code:
-   - Claude Code: `python install.py claude` writes the broker into the main checkout's `.mcp.json`, and the hook that
-     refuses direct Unity MCP calls into `.claude/settings.json`. Only the broker's own entries are replaced.
-   - Codex: `python install.py codex` writes each worktree's `.codex/config.toml` (broker on, direct Unity MCP off) and
-     keeps any that exist.
+   - Claude Code: `python install.py claude` writes the broker into the main checkout's `.mcp.json`, the hook that
+     refuses direct Unity MCP calls into `.claude/settings.json`, and the `worktree-broker` skill (how to hold the
+     editor and players only while in use, and how to resolve refusals, leases and shared-file commits) into
+     `.claude/skills/`. Only the broker's own entries are replaced. Any MCP client also gets a short version of those
+     rules from the broker's MCP `instructions` at connect.
+   - Codex: `python install.py codex` writes each worktree's `.codex/config.toml` (broker on, direct Unity MCP off),
+     keeping any that exist, and the `worktree-broker` skill into `~/.codex/skills/`.
 5. Open the main checkout in Unity, then start a chat (or reopen a running one) and call `worktree_capabilities`. It
    says which route the chat is on and how to check its work there.
 6. Optional: `python install.py claude-hooks` prints the Claude Code hooks that give the dashboard each chat's state

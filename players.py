@@ -348,10 +348,16 @@ def _touch(directory):
 
 
 def _last_use(directory, info):
-    try:
-        return (directory / LAST_USE).stat().st_mtime
-    except OSError:
-        return info.get("started", 0)
+    """The player's last broker use. A player from an older broker (no owner recorded) is driven by code that never
+    marks use, so its own log being written counts too; otherwise an adopted player in active use would idle out."""
+    stamps = [info.get("started", 0)]
+    files = [directory / LAST_USE] + ([] if info.get("owner") else [Path(info.get("log") or directory / "player.log")])
+    for file in files:
+        try:
+            stamps.append(file.stat().st_mtime)
+        except OSError:
+            pass
+    return max(stamps)
 
 
 def _stopped_note(run_id):

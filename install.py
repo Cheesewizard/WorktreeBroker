@@ -4,12 +4,13 @@ Each command writes its configs from the Python running it (`sys.executable`) an
 work for whoever runs it and nobody types a path by hand. Nothing existing is overwritten except the broker's own entries, which are replaced in place.
 
     python install.py config         routes.json and project.json, if missing, worked out from this checkout
-    python install.py claude         the main checkout's .mcp.json (broker server) and .claude/settings.json
-                                     (the hook that blocks direct Unity MCP)
+    python install.py claude         the main checkout's .mcp.json (broker server), .claude/settings.json
+                                     (the hook that blocks direct Unity MCP) and the worktree-broker skill in
+                                     .claude/skills/ (replaced in place: it is the broker's own file)
     python install.py claude-hooks   prints the user-level Claude Code hooks for the dashboard's chat state;
                                      --write merges them into ~/.claude/settings.json (a .bak copy is kept)
-    python install.py codex          each worktree's .codex/config.toml (broker on, direct Unity MCP off); keeps
-                                     existing files
+    python install.py codex          each worktree's .codex/config.toml (broker on, direct Unity MCP off; keeps
+                                     existing files) and the worktree-broker skill in ~/.codex/skills/
     python install.py all            config, claude and codex, then prints the hooks
 
 Run it with the Python you installed requirements.txt into. The broker always runs from the main checkout's copy of this
@@ -96,6 +97,22 @@ def claude():
               if not any("block_direct_unity.py" in item.get("command", "") for item in entry.get("hooks", []))]
     pre.append({"matcher": f"mcp__{direct}__.*", "hooks": [hook]})
     _write(settings_path, settings)
+    install_skill(repository)
+
+
+def install_skill(base, folder=".claude/skills"):
+    """Copy skills/worktree-broker to <base>/<folder>/worktree-broker: a project's .claude/skills for Claude Code
+    (`claude`), the user's ~/.codex/skills for Codex (`codex`; Codex reads skills there, in the same SKILL.md format).
+    The copy is the broker's own file and is replaced in place."""
+    import shutil
+
+    source = Path(__file__).resolve().parent / "skills" / "worktree-broker"  # the code's own copy, not HERE
+    target = Path(base) / folder / "worktree-broker"
+    target.mkdir(parents=True, exist_ok=True)
+    for file in source.iterdir():
+        if file.is_file():
+            shutil.copyfile(file, target / file.name)
+    print(f"Wrote {target}")
 
 
 def _session_hooks():
@@ -103,7 +120,10 @@ def _session_hooks():
     hook = {"type": "command", "command": command, "timeout": 10, "async": True}
     hooks = {event: [{"hooks": [dict(hook)]}] for event in HOOK_EVENTS}
     # Who last edited which file, so a compile error can name the chat (compile_status.py).
-    hooks["PostToolUse"] = [{"matcher": "Edit|Write|MultiEdit|NotebookEdit", "hooks": [dict(hook)]}]
+    hooks["PostToolUse"] = [{"matcher": "Edit|Write|MultiEdit|NotebookEdit", "hooks": [dict(hook)]},
+                            # shell commands' edits, for the commit guard (shell_edits.py)
+                            {"matcher": "Bash|PowerShell", "hooks": [dict(hook)]}]
+    hooks["PreToolUse"] = [{"matcher": "Bash|PowerShell", "hooks": [dict(hook)]}]
     return hooks
 
 
@@ -144,6 +164,7 @@ def codex():
             f"command = {json.dumps(str(PYTHON))}\nargs = {arguments}\nstartup_timeout_sec = 60\n",
             encoding="utf-8")
         print(f"Wrote {target}")
+    install_skill(Path.home() / ".codex", "skills")
 
 
 def main():

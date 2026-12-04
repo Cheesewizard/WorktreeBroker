@@ -153,7 +153,8 @@ launched outside the broker's job like the player. Every 3 s it stops the player
 `keep: true` on `player_start`/`preview_start` skips the turn-end and idle stops, for a player left open for the user to
 play; it still stops when its chat closes. The watchdog writes the reason to `stopped.json` in the run folder, and
 `player_command` on that run quotes it. A broker adopts, at start, every running player without a live watchdog (from
-an older broker, or whose watchdog died); such players have no recorded owner, so only the idle check applies.
+an older broker, or whose watchdog died); such players have no recorded owner, so only the idle check applies, and
+because an older broker never marks use, the player's own log being written counts as use for them.
 
 ### Security
 

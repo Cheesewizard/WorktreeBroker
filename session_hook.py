@@ -11,6 +11,21 @@ from pathlib import Path
 import sys
 
 
+def _interrupted(payload, root):
+    """The session was still Working (no Stop since its last prompt) and the transcript shows an interrupt marker."""
+    from hashlib import sha256
+
+    from broker_state import HERE, read_json
+    from shell_edits import was_interrupted
+
+    session = payload.get("session_id")
+    try:
+        state = read_json(HERE / ".sessions" / f"{sha256(session.encode()).hexdigest()}.json").get("state")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return state == "Working" and was_interrupted(payload.get("transcript_path"))
+
+
 def main():
     try:
         parser = argparse.ArgumentParser()
@@ -24,13 +39,33 @@ def main():
         root = args.worktree.resolve() if args.worktree else project_root_for(payload.get("cwd"))
         if root is None:
             return
-        if payload.get("hook_event_name") == "PostToolUse":
-            # Who last edited which file, so a compile error can name the chat that made it (compile_status.py).
-            file_path = (payload.get("tool_input") or {}).get("file_path") or (payload.get("tool_input") or {}).get("notebook_path")
-            if file_path and Path(file_path).suffix.lower() in {".cs", ".asmdef", ".uss", ".uxml"}:
-                from compile_status import record_edit
+        event = payload.get("hook_event_name")
+        if event == "PreToolUse" and payload.get("tool_name") in {"Bash", "PowerShell"}:
+            from shell_edits import before
 
-                record_edit(payload.get("session_id"), args.source, root, Path(file_path).resolve())
+            before(payload.get("session_id"))  # shell_edits.py: what this command changes is recorded after it
+            return
+        if event == "PostToolUse" and payload.get("tool_name") in {"Bash", "PowerShell"}:
+            from edit_owners import chat_identity
+            from shell_edits import after
+
+            after(payload.get("session_id"), args.source, root, chat_identity())
+            return
+        if event == "UserPromptSubmit" and _interrupted(payload, root):
+            # Esc ends a turn with no hook; free what it held before the new turn starts (shell_edits.py).
+            import presence
+            import turn_end
+
+            turn_end.finish(presence.ancestors())
+        if payload.get("hook_event_name") == "PostToolUse":
+            # Who edited which file: a compile error names the chat that made it (compile_status.py), and a commit
+            # refuses another chat's uncommitted edits (edit_owners.py). Every file type counts for the second.
+            file_path = (payload.get("tool_input") or {}).get("file_path") or (payload.get("tool_input") or {}).get("notebook_path")
+            if file_path:
+                from compile_status import record_edit
+                from edit_owners import chat_identity
+
+                record_edit(payload.get("session_id"), args.source, root, Path(file_path).resolve(), chat_identity())
             return
         record_session(payload, root, args.source)
         if payload.get("hook_event_name") in {"Stop", "Interrupt", "SessionEnd"}:

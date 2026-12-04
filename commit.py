@@ -11,7 +11,17 @@ another chat staged are never read or changed for the commit itself. HEAD moves 
 only the committed paths are refreshed in the shared index (`reset -q -- <paths>`), and the post-commit hook runs (Git
 LFS's). Repositories with pre-commit, prepare-commit-msg or commit-msg hooks are refused instead of skipping them.
 
-CLI: python tools/WorktreeBroker/commit.py -m "message" [-C <checkout>] [--dry-run] [--untrack <path>] -- <path> ...
+Other chats' edits: a named file that another chat edited (Edit/Write, recorded by the session hook) after the file's
+last commit is refused, naming that chat (edit_owners.py), because a whole-file commit would take its unfinished work.
+Either commit only your own hunks with --patch, or pass --include-others when taking theirs is deliberate (say so in
+the message). A commit with no chat above it (the owner's terminal) is never refused.
+
+--patch <file> commits exactly the hunks in a patch (`git diff` output, paths relative to the repository), applied to
+the private index with `git apply --cached`; the working tree keeps everything, so the other chat's lines stay
+uncommitted for it. Make one with `git diff -- <file> > mine.patch` and delete the hunks that aren't yours.
+
+CLI: python tools/WorktreeBroker/commit.py -m "message" [-C <checkout>] [--dry-run] [--untrack <path>]
+     [--patch <file>] [--include-others] -- <path> ...
      (-F <file> reads the message from a file; "-" reads it from stdin). --untrack (repeatable) stops tracking a path
      but keeps it on disk, like `git rm --cached`, in the same private-index commit, so nothing is staged in the shared
      index first.
@@ -90,16 +100,27 @@ def _changed(root, paths):
     return [line[3:].strip().strip('"') for line in out.splitlines() if len(line) > 3]
 
 
-def _build(root, head, paths, message, untrack=()):
+def _patch_paths(root, patch):
+    """Repository-relative paths a patch touches (git apply --numstat)."""
+    out = _out(root, "apply", "--numstat", "-z", str(patch))
+    return [field.split("\t")[-1] for field in out.split("\0") if "\t" in field]
+
+
+def _build(root, head, paths, message, untrack=(), patch=None):
     with tempfile.TemporaryDirectory() as tmp:
         env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
         _git(root, "read-tree", head, env=env)
         # A path gone from both the disk and HEAD has nothing to commit (git add would fail on the pathspec).
         paths = [p for p in paths if (Path(root) / p).exists() or _out(root, "ls-files", "--", p, env=env)]
-        if not paths and not untrack:
+        if not paths and not untrack and not patch:
             return None, ""
         if paths:
             _git(root, "add", "-A", "--", *paths, env=env)
+        if patch:
+            applied = _git(root, "apply", "--cached", "--recount", "--whitespace=nowarn", str(patch), env=env, check=False)
+            if applied.returncode != 0:
+                raise RuntimeError("The patch does not apply to HEAD (it must be `git diff` output against the last "
+                                   f"commit, paths relative to the repository): {applied.stderr.strip()[:400]}")
         if untrack:
             _git(root, "rm", "-q", "--cached", "--ignore-unmatch", "--", *untrack, env=env)
         tree = _out(root, "write-tree", env=env)
@@ -110,11 +131,30 @@ def _build(root, head, paths, message, untrack=()):
     return commit, files
 
 
-def commit(root, paths, message, dry_run=False, untrack=()):
+def _guard(root, paths, me=None):
+    """Refuse named files that another chat edited since their last commit (edit_owners.py)."""
+    import edit_owners
+
+    me = edit_owners.chat_identity() if me is None else me
+    conflicts = edit_owners.foreign_edits(root, paths, me)
+    if conflicts:
+        raise RuntimeError("Another chat has uncommitted edits in these files, and a whole-file commit would take them:\n- "
+                           + "\n- ".join(edit_owners.describe(conflicts))
+                           + "\nCommit only your hunks: `git diff -- <file> > mine.patch`, delete the hunks that aren't "
+                             "yours, then commit with --patch mine.patch (commit_paths: patch). If taking theirs is "
+                             "deliberate (they asked, or their chat is gone and the owner agreed), pass --include-others "
+                             "(commit_paths: include_others) and say so in the message.")
+
+
+def commit(root, paths, message, dry_run=False, untrack=(), patch=None, include_others=False, me=None):
     root = Path(_out(root, "rev-parse", "--show-toplevel"))
     untrack = [str(p) for p in untrack]
     paths = [str(p) for p in paths if str(p) not in untrack]
-    if not paths and not untrack:
+    if patch is not None:
+        patch = Path(patch).resolve()
+        if not patch.is_file():
+            raise ValueError(f"No patch file at {patch}")
+    if not paths and not untrack and not patch:
         raise ValueError("Name the paths to commit; this tool never commits everything.")
     for path in [*paths, *untrack]:
         # "." or the repository root would sweep in every other chat's unfinished work; ":(...)" is git pathspec magic.
@@ -130,12 +170,15 @@ def commit(root, paths, message, dry_run=False, untrack=()):
     if _git(root, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False).returncode == 0:
         raise RuntimeError("A merge is in progress in this checkout; finish it with git first.")
     _check_hooks(root)
+    if not include_others:
+        _guard(root, paths, me)
+    patched = _patch_paths(root, patch) if patch else []
     with CheckoutLock(root):
         for attempt in range(RETRIES):
             head = _out(root, "rev-parse", "HEAD")
-            new, files = _build(root, head, paths, message, untrack)
+            new, files = _build(root, head, paths, message, untrack, patch)
             if new is None:
-                return {"committed": False, "reason": "None of these paths differ from HEAD.", "paths": paths}
+                return {"committed": False, "reason": "None of these paths differ from HEAD.", "paths": [*paths, *patched]}
             if dry_run:
                 return {"committed": False, "dry_run": True, "branch": branch, "files": files.splitlines()}
             swap = _git(root, "update-ref", "-m", f"commit (broker): {message.splitlines()[0][:80]}", "HEAD", new, head,
@@ -148,7 +191,7 @@ def commit(root, paths, message, dry_run=False, untrack=()):
         # Refresh only the committed paths in the shared index; another chat's staged files stay staged.
         refreshed = True
         for _ in range(20):
-            if _git(root, "reset", "-q", "HEAD", "--", *paths, *untrack, check=False).returncode == 0:
+            if _git(root, "reset", "-q", "HEAD", "--", *paths, *untrack, *patched, check=False).returncode == 0:
                 break
             time.sleep(0.25)  # index.lock held by another git command
         else:
@@ -163,6 +206,10 @@ def commit(root, paths, message, dry_run=False, untrack=()):
     left = _changed(root, paths) if paths else []
     if left:
         result["still_changed"] = left  # edited again while committing
+    if patched:
+        result["left_uncommitted"] = _changed(root, patched)  # the hunks the patch left out, still on disk
+    if include_others:
+        result["included_others"] = True
     return result
 
 
@@ -173,6 +220,9 @@ def main():
     parser.add_argument("-F", dest="message_file")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--untrack", action="append", default=[], help="stop tracking this path, keep the file")
+    parser.add_argument("--patch", help="commit only the hunks in this patch file (git diff output)")
+    parser.add_argument("--include-others", action="store_true",
+                        help="commit named files even though another chat has uncommitted edits in them")
     parser.add_argument("paths", nargs="*")
     args = parser.parse_args()
     if args.message_file:
@@ -183,7 +233,13 @@ def main():
     # Paths on the command line are relative to where it was run, like git's own.
     paths = [os.path.abspath(p) for p in args.paths]
     untrack = [os.path.abspath(p) for p in args.untrack]
-    print(json.dumps(commit(args.root, paths, message, args.dry_run, untrack), indent=2))
+    try:
+        result = commit(args.root, paths, message, args.dry_run, untrack, args.patch and os.path.abspath(args.patch),
+                        args.include_others)
+    except (RuntimeError, ValueError) as error:
+        print(f"Not committed: {error}", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":

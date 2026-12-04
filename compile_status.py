@@ -29,15 +29,16 @@ def read_status():
         return None
 
 
-def record_edit(session_id, source, worktree, file_path):
-    """Append one edit (hook side). Never raises."""
+def record_edit(session_id, source, worktree, file_path, chat=None, via=None):
+    """Append one edit (hook side). Never raises. chat: the editing chat's identity (edit_owners.chat_identity)."""
     try:
         EDITS.parent.mkdir(parents=True, exist_ok=True)
         if EDITS.exists() and EDITS.stat().st_size > MAX_EDIT_LOG:
             lines = EDITS.read_text(encoding="utf-8").splitlines()[-2000:]
             EDITS.write_text("\n".join(lines) + "\n", encoding="utf-8")
         line = json.dumps({"time": round(time.time(), 3), "session": session_id, "source": source,
-                           "worktree": str(worktree), "file": str(file_path)})
+                           "worktree": str(worktree), "file": str(file_path), "chat": chat,
+                           **({"via": via} if via else {})})
         with EDITS.open("a", encoding="utf-8") as handle:
             handle.write(line + "\n")
     except OSError:

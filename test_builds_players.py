@@ -373,3 +373,11 @@ def test_finish_releases_the_lease_and_marks_the_turn(tmp_path, monkeypatch):
     assert lease._read() is None
     assert turn_end.turn_ended_at(4242) == 123.0
     assert turn_end.finish([70, 11, 51], stop_play_mode=False) == []
+
+
+def test_an_adopted_player_counts_its_log_as_use(tmp_path):
+    (tmp_path / "player.log").write_text("busy", encoding="utf-8")
+    legacy = {"started": 1, "log": str(tmp_path / "player.log")}
+    assert players._last_use(tmp_path, legacy) > 1000
+    owned = {**legacy, "owner": {"pid": 1, "started": 0}}
+    assert players._last_use(tmp_path, owned) == 1  # a chatty log never keeps an owned player alive

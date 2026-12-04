@@ -97,7 +97,26 @@ python tools/WorktreeBroker/commit.py -m "Stop tracking local config" --untrack 
 `--untrack <path>` (repeatable, command line only) stops tracking a file but keeps it on disk, like `git rm --cached`,
 inside the same private-index commit, so nothing is staged in the shared index first.
 
-Through the broker: `commit_paths {paths, message, dry_run}` on every route.
+Through the broker: `commit_paths {paths, message, dry_run, patch, include_others}` on every route.
+
+### Another chat's edits in the same file
+
+A whole-file commit of a shared file (a decisions log, a changelog) would also take another chat's unfinished lines. So
+the session hook records every Edit/Write with the editing chat's identity (`.sessions/edits.jsonl`; the chat is its
+nearest `claude.exe`/`codex.exe`/`node.exe` ancestor and that process's start time), and `commit.py` refuses a named file
+that another chat edited after the file's last commit, naming the chat (`edit_owners.py`). Two ways on:
+
+- `--patch <file>` (`commit_paths`: `patch`) commits exactly the hunks in a `git diff` patch, applied to the private
+  index with `git apply --cached`. The working tree keeps the other chat's lines, uncommitted, for it; the result's
+  `left_uncommitted` lists those files. Make the patch with `git diff -- <file>` and delete the hunks that aren't yours.
+- `--include-others` (`include_others`) commits the files whole on purpose; the result says `included_others`.
+
+Shell commands count too: the hook stamps the time before each Bash/PowerShell call and afterwards records every
+changed, non-ignored file modified since then as that chat's edit (`"via": "shell"`, `shell_edits.py`; `git status`, ~0.3 s
+in the async hook). Limits: background commands that finish after their call returned, and other programs' writes, aren't
+recorded; a long command can claim a file another program wrote meanwhile; records from before this change carry no
+chat and count as unknown; a commit with no chat above it (the owner's terminal) is never refused. The
+`worktree-broker` skill walks a chat through this.
 
 ## Combined view of several worktrees (`integrate`, `integrate_status`, `integrate_list`)
 

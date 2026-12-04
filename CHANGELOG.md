@@ -4,6 +4,18 @@ Worktree Broker for Unity.
 
 ## Unreleased
 
+- Commits never take another chat's edits silently: the session hook records every Edit/Write with the editing chat,
+  and `commit.py`/`commit_paths` refuse a file another chat edited since its last commit, naming it. `--patch`
+  (`patch`) commits only your hunks; `--include-others` takes theirs on purpose. See `docs/checks-and-git.md`.
+- Shell edits and Esc: the guard also records files changed by Bash/PowerShell commands (PreToolUse/PostToolUse hooks,
+  `shell_edits.py`), and a turn stopped with Esc is freed when the next message arrives. Rerun
+  `python install.py claude-hooks --write` to add the new hooks.
+- Core rules for every client: each broker route sends a short `instructions` text at MCP connect (`broker.INSTRUCTIONS`,
+  ~300 tokens), so Cursor, VS Code or any other MCP client gets them with no install step.
+- `worktree-broker` skill (`skills/worktree-broker/SKILL.md`), installed into a project's `.claude/skills/` by
+  `python install.py claude` and into `~/.codex/skills/` by `python install.py codex`: holding the editor and players only while in use, what each refusal means and how to
+  resolve it, and committing in a shared checkout.
+
 - Build retention and layout: managed builds go to `Builds/Previews/<build id>/` (`preview_start`) and
   `Builds/Players/<build id>[-label]/` (`build_player` with a bare file name and optional `label`). Each folder keeps the
   newest `builds.keep` (default 5); older ones are deleted on each new request and by housekeeping, never one that is
