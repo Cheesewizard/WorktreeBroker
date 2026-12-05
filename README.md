@@ -74,7 +74,7 @@ import worker, and a fresh worktree's first import is slow, so a few editors can
 - Python 3.12 or later (3.13 tested) with `pip install -r requirements.txt` (`mcp` 1.29, `psutil`, `websockets`, `pywin32`).
 - git, and [uv](https://docs.astral.sh/uv/) for `uvx`, which starts Unity's MCP server (`mcpforunityserver==10.3.0`).
 - Unity 6 (tested on 6000.4) with the Unity project at the repository root, the `com.coplaydev.unity-mcp` package (keep
-  it matching the pinned server) and this repository's `unity-package/` (`com.worktreebroker.unity`).
+  it matching the pinned server) and this repository's `unity-package/` (`com.philipigo.worktreebroker`).
 - Optional: `com.unity.pipeline` (0.10.0-exp.1 or later; 1.0.0 tested) for C# view reload and the player tools. Without
   it, only stylesheets reload and `player_*` has nothing to talk to.
 - An MCP client: Claude Code or Codex. Other MCP clients can call the tools, but chat state on the dashboard comes from
@@ -90,7 +90,7 @@ where this folder sits, and never needs editing by hand. Run it with the Python 
    `git submodule add https://github.com/Cheesewizard/WorktreeBroker.git tools/WorktreeBroker`. The broker then treats
    the superproject (your game) as the project, and changes to the broker itself are committed inside the submodule.
 2. Add the Unity package to `Packages/manifest.json`:
-   `"com.worktreebroker.unity": "file:../tools/WorktreeBroker/unity-package"` (see `unity-package/README.md`).
+   `"com.philipigo.worktreebroker": "file:../tools/WorktreeBroker/unity-package"` (see `unity-package/README.md`).
 3. `python install.py config`. It writes `routes.json` (the main route is the checkout this folder is in, pinned to the
    branch it's on now) and a minimal `project.json`, and keeps files that already exist. Both are optional: without
    `routes.json` the broker works out the same main route by itself, and without `project.json` it runs with defaults.

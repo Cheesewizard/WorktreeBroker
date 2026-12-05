@@ -4,6 +4,8 @@ Worktree Broker for Unity.
 
 ## Unreleased
 
+- The Unity package id is now `com.philipigo.worktreebroker` (was `com.worktreebroker.unity`), with Philip Igo as
+  author and in the LICENSE. Rename the key in your project's `Packages/manifest.json`.
 - Dashboard Overview and Machine reworked so they answer questions instead of listing readings: a summary sentence
   (what needs you, the editor, room to start more), chats named by their own titles with their last Unity call, a
   compact editor card with the compile folded in, and memory reduced to RAM, reserved memory and the discrete GPU.

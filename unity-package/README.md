@@ -1,12 +1,12 @@
-# Worktree Broker for Unity: editor package (`com.worktreebroker.unity`)
+# Worktree Broker for Unity: editor package (`com.philipigo.worktreebroker`)
 
 The Unity side of the Worktree Broker for Unity (`../README.md`). Install it in the project the broker serves.
 
 ## Install
 
 - **Local copy** (the broker sits inside your repo, for example at `tools/WorktreeBroker`): add to `Packages/manifest.json`
-  `"com.worktreebroker.unity": "file:../tools/WorktreeBroker/unity-package"`.
-- **From git**: `"com.worktreebroker.unity": "https://github.com/Cheesewizard/WorktreeBroker.git?path=/unity-package"` (the broker's own repository; from a copy inside another repository, use that repository's URL and folder).
+  `"com.philipigo.worktreebroker": "file:../tools/WorktreeBroker/unity-package"`.
+- **From git**: `"com.philipigo.worktreebroker": "https://github.com/Cheesewizard/WorktreeBroker.git?path=/unity-package"` (the broker's own repository; from a copy inside another repository, use that repository's URL and folder).
 
 If you edit `manifest.json` while the editor is open, an asset refresh does not load the package: Package Manager only
 re-resolves when the editor regains focus or when something calls `UnityEditor.PackageManager.Client.Resolve()` (from

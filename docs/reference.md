@@ -82,7 +82,7 @@ and its approval settings, and clients use them for approvals rather than puttin
 | `housekeeping.py` | Prunes old run data in the background at broker start (once an hour at most); `python housekeeping.py` forces a pass. |
 | `project.json`, `project.example.json` | The project's description (template: `project.example.json`; see [Project configuration](configuration.md#project-configuration)). |
 | `routes.json`, `routes.example.json` | The worktrees served and their routes (template: `routes.example.json`). |
-| `unity-package/` | The Unity package (`com.worktreebroker.unity`): CompileReport, LiveStyles, LiveReload, BrokerCapture, EditorIdleGuard, BrokerFiles, and `Editor/BuildQueue.cs` (the build queue and its `[BuildHandler]` hook). |
+| `unity-package/` | The Unity package (`com.philipigo.worktreebroker`): CompileReport, LiveStyles, LiveReload, BrokerCapture, EditorIdleGuard, BrokerFiles, and `Editor/BuildQueue.cs` (the build queue and its `[BuildHandler]` hook). |
 | `install.py` | Setup from this machine's paths: `config`, `claude`, `claude-hooks`, `codex`, `all`. Records the Python it ran with in `.python-path` (gitignored) for `Open Dashboard.cmd`. |
 | `install_worktree_defaults.py`, `install_session_hooks.py`, `register_player.py` | Setup helpers (`install_worktree_defaults.py` is `install.py codex`). |
 | `LICENSE` | MIT. The Unity package carries a copy (`unity-package/LICENSE.md`). |

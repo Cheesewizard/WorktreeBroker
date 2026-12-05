@@ -12,7 +12,7 @@ Python 3.12 or later (3.13 tested) with `requirements.txt` (`mcp`, `psutil`, `we
 The Unity project must be at the root of the git repository (an `Assets` folder at the top). A project in a subfolder
 isn't supported yet, and the broker says so.
 
-- **Unity package**: add `com.worktreebroker.unity` to `Packages/manifest.json` (see `unity-package/README.md`).
+- **Unity package**: add `com.philipigo.worktreebroker` to `Packages/manifest.json` (see `unity-package/README.md`).
 - **Routes** (optional): `python install.py config` writes `routes.json` from this checkout, or copy
   `routes.example.json`. The `main` route names the editor checkout and its development branch; change the branch there
   when development moves. Without `routes.json` the broker uses one main route, the repository this folder sits in,
@@ -62,7 +62,7 @@ Templates fill `{name}` slots by plain text replacement, so C# braces in snippet
 `{main}` the main checkout, `{worktree}` the worktree being checked, `{work}` its `.runs/verify/...` folder,
 `{filter}` the test filter, `{broker}` this folder.
 
-**Editor side.** The scripts that run inside Unity ship in `unity-package/` (`com.worktreebroker.unity`; see its
+**Editor side.** The scripts that run inside Unity ship in `unity-package/` (`com.philipigo.worktreebroker`; see its
 `README.md`). Without the package the features below have nothing to show.
 
 - `CompileReport`: writes each compile's result after every compile (`editor_compile_status`, the dashboard's compile line).
