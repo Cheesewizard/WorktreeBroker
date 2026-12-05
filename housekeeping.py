@@ -13,9 +13,13 @@ and deletes the rest:
 | player runs (`.runs/<route>/<run id>/`) | last 7 days, and any still running |
 | session files (`.sessions/*.json`) | everything but Closed ones older than a day and any untouched for 7 days |
 | player builds (`Builds/Previews/*`, `Builds/Players/*`) | newest `builds.keep` (default 5) per folder, see builds.py |
+| build queue results (`<main>/Library/WorktreeBroker/builds/*.result.json`) | last 7 days, and the current preview's |
+| turn-end marks (`.runs/turns/<broker pid>.json`) | while that broker process is alive |
+| launch locks (`.runs/players/launch-*.lock`) | while a start holds one, and for an hour after |
 
 `run()` is cheap and throttled to once an hour (a marker file), so every broker can call it at start. Outside the broker's own
-folders it touches only the snapshot refs it created itself and the two build folders builds.py manages.
+folders it touches only the snapshot refs it created itself, the two build folders builds.py manages and the build
+queue's old result files.
 """
 
 import json
@@ -125,6 +129,54 @@ def _builds():
         return 0
 
 
+def _build_results(now):
+    try:
+        import builds
+
+        return builds.prune_results(7 * DAY, now)
+    except Exception:  # noqa: BLE001 - a missing main route must not stop the other pruning
+        return 0
+
+
+def _pid_alive(pid):
+    try:
+        import psutil
+
+        return psutil.pid_exists(pid)
+    except Exception:  # noqa: BLE001 - unknown counts as alive, so a live chat's mark is never removed
+        return True
+
+
+def _turn_marks():
+    """Turn-end marks of broker processes that are gone (turn_end.py writes one per broker pid)."""
+    removed = 0
+    for mark in (RUNS / "turns").glob("*.json"):
+        if mark.stem.isdigit() and not _pid_alive(int(mark.stem)):
+            removed += _remove(mark)
+    return removed
+
+
+def _launch_locks(now):
+    """Per-folder launch locks (players.py) older than an hour that no start holds: the lock is a byte lock on an open
+    handle, so one we can take ourselves has no owner. Windows refuses to delete a file another process has open."""
+    import msvcrt
+
+    removed = 0
+    for path in (RUNS / "players").glob("launch-*.lock"):
+        if _age(path, now) < HOUR:
+            continue
+        try:
+            with path.open("a+b") as handle:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            continue  # a player start holds it right now
+        removed += _remove(path)
+    return removed
+
+
 def run(force=False, now=None):
     """Prune once an hour at most. Returns {what: items removed}, or None when skipped by the throttle."""
     now = time.time() if now is None else now
@@ -140,6 +192,9 @@ def run(force=False, now=None):
         "player_runs": _player_runs(now),
         "sessions": _sessions(now),
         "builds": _builds(),
+        "build_results": _build_results(now),
+        "turn_marks": _turn_marks(),
+        "launch_locks": _launch_locks(now),
     }
 
 

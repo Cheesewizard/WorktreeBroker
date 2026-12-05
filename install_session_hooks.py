@@ -1,4 +1,8 @@
-"""Install reviewable Codex hooks in explicitly selected worktrees."""
+"""Install reviewable Codex hooks in explicitly selected worktrees.
+
+Lifecycle events only (session state for the dashboard, turn end frees leases and players). No tool-use hooks are
+installed, so Codex chats' file edits are not recorded in .sessions/edits.jsonl and the commit guard (edit_owners.py)
+never sees them."""
 
 import argparse
 import json

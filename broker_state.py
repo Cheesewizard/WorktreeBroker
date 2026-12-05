@@ -39,6 +39,19 @@ def default_routes():
                 ["git", "-C", str(HERE), "rev-parse", "--show-superproject-working-tree"],
                 text=True, timeout=5, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).strip()
+            if not superproject:
+                # A standalone clone (the broker's own repository, outside the game) can't guess the project: its own
+                # checkout is the broker, not a Unity project. routes.json must name it.
+                toplevel = subprocess.check_output(
+                    ["git", "-C", str(HERE), "rev-parse", "--show-toplevel"],
+                    text=True, timeout=5, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).strip()
+                if Path(toplevel).resolve() == HERE:
+                    raise RuntimeError(
+                        f"No routes.json in {HERE}, and this broker is its own repository (not inside a Unity "
+                        f"project), so the project can't be worked out. Run `python install.py config --project "
+                        f"<your project's main checkout>`, or copy routes.example.json to routes.json and set the main "
+                        f"route's worktree and development_branch.")
             common = subprocess.check_output(
                 ["git", "-C", superproject or str(HERE), "rev-parse", "--path-format=absolute", "--git-common-dir"],
                 text=True, timeout=5, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -97,7 +110,8 @@ def _project():
 
 
 # Everything project-specific comes from config, never from code. routes.json's main route gives the repository
-# ("worktree"; default: the checkout this broker folder sits in, tools/WorktreeBroker). project.json gives the rest:
+# ("worktree"; default: the checkout this broker folder sits in, e.g. as a submodule; a standalone clone needs
+# routes.json). project.json gives the rest:
 # the name the dashboard shows (default: the repository's folder name), the MCP server name, the editor C# hooks, the
 # verify checks and the player. A feature whose section is missing is reported as not configured.
 _MAIN = _main_route()
@@ -183,7 +197,7 @@ def player_running(info):
     import psutil  # lazy: the session hook imports this module and must start fast
 
     try:
-        return psutil.Process(info["pid"]).create_time() == info["process_started_at"]
+        return abs(psutil.Process(info["pid"]).create_time() - info["process_started_at"]) < 1  # same process, allowing rounding
     except psutil.NoSuchProcess:
         return False
 

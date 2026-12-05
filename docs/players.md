@@ -3,7 +3,7 @@
 Part of [Worktree Broker for Unity](../README.md).
 
 There are two ways to run a built player from a worktree. Bot matches use the player route. Driving a development
-build uses Unity Pipeline's runtime server, and works on the editor and source routes.
+build uses Unity Pipeline's runtime server, and works on every route.
 
 ## Bot matches (player route)
 
@@ -22,9 +22,9 @@ The Pipeline tools below are the newer, general way to drive a running build. Pi
 
 ## Driving a development player (Unity Pipeline)
 
-Five tools start, command, list, read and stop a player through Unity Pipeline's runtime server:
-`player_start`, `player_command`, `player_list`, `player_log` and `player_stop`. They are on the main editor route and
-on every source route. Building the player is done with `build_player` ([Player builds](builds.md)).
+Seven tools start, command, capture, list, read and stop a player through Unity Pipeline's runtime server:
+`preview_start`, `player_start`, `player_command`, `player_capture`, `player_list`, `player_log` and `player_stop`. They
+are on every route (main editor, source and player). Building the player is done with `build_player` ([Player builds](builds.md)).
 
 ### Requirements
 
@@ -46,8 +46,12 @@ on every source route. Building the player is done with `build_player` ([Player 
 ### Commands
 
 `player_command` takes `command` as `"group name"`, `parameters` (an object, by parameter name), an optional `run_id`
-(default: the newest running player) and an optional `timeout` in seconds, from 1 to 120 (default 60). The reply is
+and an optional `timeout` in seconds, from 1 to 120 (default 60). The reply is
 Pipeline's, with the `run_id` and `command` added.
+
+Without `run_id`, `player_command`, `player_log` and `player_stop` use the newest running non-preview player that this
+chat's broker started, never another chat's. If it started none, the call fails, lists the running run IDs and asks for
+`run_id`. Previews always need their `run_id`.
 
 Pipeline's own commands:
 
@@ -84,10 +88,9 @@ returned build ID to check when it is available.
 Projects opt in with `preview.executable` in `project.json`. The project's build handler can use that
 dedicated executable name to choose its scene and payload. The `preview` section also accepts an optional
 `preset`, launch `arguments` and `seed_files` (filename to project-relative fixture path, copied into each
-run's directory). Landgrab configures the preview `env` to set `LANDGRAB_BROKER_PREVIEW=1`, `LANDGRAB_TEXT_ONLY=1`,
-`LANDGRAB_VRAM_POOL=0` and `LANDGRAB_BROKER_PREVIEW_DATA` to that run's directory.
-Landgrab's `CoopAdventurePreview.exe` uses the co-op scene, omits bundled model weights and uses the
-cached rarity-pack journey for Continue when configured. Each preview saves to its own copy.
+run's directory) and `env`. For example, a project can set `MYGAME_PREVIEW=1` and `MYGAME_PREVIEW_DATA` to `{run}`
+(that run's directory) in the preview `env`, and its `MyGamePreview.exe` can then load a lighter scene, leave out large
+optional payloads and load a seeded save, with each preview saving to its own copy.
 
 Use Pipeline's `script eval` to inspect and modify runtime state and `runtime simulate_pointer` or
 `runtime simulate_key` for input. A standalone capture shows the current player resolution. Use Main's
@@ -98,8 +101,8 @@ fresh build, and a cached build always represents the Main files used when it wa
 
 - `player_start` refuses to launch unless at least 2 GiB of RAM is free.
 - The player writes `.unity-pipeline-runtime-port` beside its executable: `{pid, port, evalToken, ...}`. Two copies
-  started from one folder overwrite that file, so the broker starts one copy per folder at a time. It waits, up to 90 s,
-  until the file names the process it started, then keeps the port and token in the run record.
+  started from one folder overwrite that file, so the broker starts one copy per folder at a time. Once its turn comes
+  and the process is started, it waits up to 90 s until the file names the process it started, then keeps the port and token in the run record.
 - Several players can run at once, each on its own port from the automatic range 7900-7949.
 - A run record is `.runs/players/<run_id>/run.json`. It is local only (gitignored). The token is never returned by any
   tool. The player's log is `player.log` in the same folder.
@@ -153,8 +156,10 @@ launched outside the broker's job like the player. Every 3 s it stops the player
 `keep: true` on `player_start`/`preview_start` skips the turn-end and idle stops, for a player left open for the user to
 play; it still stops when its chat closes. The watchdog writes the reason to `stopped.json` in the run folder, and
 `player_command` on that run quotes it. A broker adopts, at start, every running player without a live watchdog (from
-an older broker, or whose watchdog died); such players have no recorded owner, so only the idle check applies, and
-because an older broker never marks use, the player's own log being written counts as use for them.
+an older broker, or whose watchdog died). A run has one watchdog at most: each holds a lock on `watchdog.lock` in the
+run folder, and a second one started for the same run exits at once. Players from an older broker have no recorded
+owner, so only the idle check applies, and because an older broker never marks use, the player's own log being written
+counts as use for them.
 
 ### Security
 

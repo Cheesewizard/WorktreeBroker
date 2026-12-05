@@ -15,8 +15,10 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
+import threading
 import time
 
 import tkinter as tk
@@ -43,6 +45,17 @@ def refresh_failure_text(error, since, attempts, have_list=False):
         kept = "Showing the last worktree list; editor and chat states are still live. " if have_list else ""
         return (f"{what} took over {error.timeout:g} s (the machine is busy or paging, see Machine). {kept}{retry}.")
     return f"Refresh failed: {error}. {retry[0].upper()}{retry[1:]}."
+TRADEMARKS = re.compile(r"\s*(\((?:TM|R|C)\)|[™®©])", re.I)
+GPU_VENDORS = re.compile(r"^(?:AMD|ATI|NVIDIA|Intel|Qualcomm|Microsoft)\s+(?=\S)", re.I)
+
+
+def short_gpu_name(name):
+    """A GPU's name without trademark marks or a leading vendor ("NVIDIA GeForce(R) RTX 4070" -> "GeForce RTX 4070",
+    "Intel(R) Arc(TM) A770" -> "Arc A770"). The vendor stays when it is the whole name."""
+    name = " ".join(TRADEMARKS.sub("", name or "").split())
+    return GPU_VENDORS.sub("", name) or name
+
+
 ACTIVE_STATES = {"Needs you", "Working", "Working? (quiet)", "Your turn", "Connected"}
 RECENT_SECONDS = 6 * 3600  # Overview also lists chats that stopped within this window
 IDLE_WORKTREE_SECONDS = 24 * 3600
@@ -123,6 +136,10 @@ class Dashboard:
         self.usage_period = tk.StringVar(value="Today")
         self.usage_executor = ThreadPoolExecutor(max_workers=1)
         self.usage_future, self.usage_data = None, None
+        # Activity: the logs are parsed only when their size or mtime changes, and the table is rebuilt only while the
+        # Activity page is showing (the rail badge needs just the failure times).
+        self.activity_signature, self.activity_shown = None, None
+        self.activity_events, self.activity_calls, self.activity_problems = [], [], []
 
         root.title(f"Worktree Broker for Unity  ·  {PROJECT_NAME}")
         root.geometry(f"{ui.px(1240)}x{ui.px(780)}")
@@ -208,6 +225,8 @@ class Dashboard:
             self.poll_performance()
         if key == "usage":
             self.poll_usage(reschedule=False)
+        if key == "activity":
+            self.poll_activity(reschedule=False)
 
     # ---------------------------------------------------------------- overview
 
@@ -267,6 +286,8 @@ class Dashboard:
                                    wraplength=ui.px(420), justify="left")
         self.room_line.pack(anchor="w", pady=(0, ui.px(8)))
         self.machine_warning = ttk.Label(machine, text="", style="Error.TLabel", wraplength=ui.px(420), justify="left")
+        # A section of the sample that failed (GPU counters, process table, page file...): the rest stays live.
+        self.sample_error = ttk.Label(machine, text="", style="Error.TLabel", wraplength=ui.px(420), justify="left")
         self.overview_meters = {}
         for key in ("ram", "commit", "gpu"):
             row = ttk.Frame(machine, style="Card.TFrame")
@@ -277,7 +298,8 @@ class Dashboard:
             row.pack(fill="x")
             self.overview_meters[key] = (row, label, meter)
         machine.bind("<Configure>", lambda event: [label.configure(wraplength=max(ui.px(200), event.width - ui.px(40)))
-                                                   for label in (self.room_line, self.machine_warning)])
+                                                   for label in (self.room_line, self.machine_warning,
+                                                                 self.sample_error)])
 
     def show_summary(self, part=None, text=None, level=None):
         """The sentence at the top of Overview: chats, editor, room. Its colour is the most urgent part's."""
@@ -712,14 +734,21 @@ class Dashboard:
         if reschedule:
             self.root.after(3000, self.poll_activity)
 
-    def fill_activity(self):
+    @staticmethod
+    def activity_files():
+        import activity
+
+        return activity.LOG, EDITOR_FILES / "editor-guard.jsonl"
+
+    def read_activity(self):
+        """Parse the call log and the guard log into events (newest first). Only called when a file changed."""
         import activity
         import editor_holder
         from presence import client_label
 
-        calls = tail_jsonl(activity.LOG)
-        guard = tail_jsonl(EDITOR_FILES / "editor-guard.jsonl", 65536)
-        now = time.time()
+        log, guard_log = self.activity_files()
+        calls = tail_jsonl(log)
+        guard = tail_jsonl(guard_log, 65536)
         events = []
         for call in calls:
             limit = editor_holder.limit_for(call.get("tool", ""))
@@ -744,28 +773,49 @@ class Dashboard:
                            "tool": what, "took": "", "result": item.get("reason", ""), "kind": "warn",
                            "editor": True, "guard": True})
         events.sort(key=lambda event: event["time"], reverse=True)
-        mode = self.activity_filter.get()
-        shown = [event for event in events if mode == "All calls"
-                 or mode == "Editor calls" and event["editor"] and not event["guard"]
-                 or mode == "Slow, failed or cut off" and event["kind"] in {"warn", "error"} and not event["guard"]
-                 or mode == "Editor guard" and event["guard"]][:500]
-        tree = self.activity_tree
-        tree.delete(*tree.get_children())
-        for index, event in enumerate(shown):
-            stamp = datetime.fromtimestamp(event["time"])
-            when = stamp.strftime("%H:%M:%S") if now - event["time"] < 86400 else stamp.strftime("%d %b %H:%M")
-            tags = [event["kind"] if event["kind"] != "ok" else "muted" if not event["editor"] else ""]
-            tree.insert("", "end", values=(when, event["who"], event["worktree"], event["tool"], event["took"],
-                                           event["result"]), tags=[tag for tag in tags if tag])
+        self.activity_events, self.activity_calls = events, calls
+        self.activity_problems = [event["time"] for event in events if event["kind"] == "error" and not event["guard"]]
+
+    def fill_activity(self):
+        signature = []
+        for path in self.activity_files():
+            try:
+                stat = os.stat(path)
+                signature.append((stat.st_size, stat.st_mtime_ns))
+            except OSError:
+                signature.append(None)
+        signature = tuple(signature)
+        if signature != self.activity_signature:
+            self.read_activity()
+            self.activity_signature = signature
+        now = time.time()
+        problems = sum(1 for stamp in self.activity_problems if now - stamp < 3600)
+        self.rail.badge("activity", str(problems) if problems else "", "error")
+        if self.page != "activity":
+            return
+        events, mode = self.activity_events, self.activity_filter.get()
+        if self.activity_shown != (signature, mode):
+            shown = [event for event in events if mode == "All calls"
+                     or mode == "Editor calls" and event["editor"] and not event["guard"]
+                     or mode == "Slow, failed or cut off" and event["kind"] in {"warn", "error"} and not event["guard"]
+                     or mode == "Editor guard" and event["guard"]][:500]
+            tree = self.activity_tree
+            tree.delete(*tree.get_children())
+            for event in shown:
+                stamp = datetime.fromtimestamp(event["time"])
+                when = stamp.strftime("%H:%M:%S") if now - event["time"] < 86400 else stamp.strftime("%d %b %H:%M")
+                tags = [event["kind"] if event["kind"] != "ok" else "muted" if not event["editor"] else ""]
+                tree.insert("", "end", values=(when, event["who"], event["worktree"], event["tool"], event["took"],
+                                               event["result"]), tags=[tag for tag in tags if tag])
+            self.activity_shown = (signature, mode)
+        # The summary is about the last hour, so it is recounted every poll (cheap: no parsing, no table rebuild).
         hour = [event for event in events if now - event["time"] < 3600 and not event["guard"]]
-        problems = [event for event in hour if event["kind"] == "error"]
-        slowest = max((call for call in calls if now - call.get("time", 0) < 3600), key=lambda call: call.get("seconds", 0),
-                      default=None)
-        parts = [f"Last hour: {len(hour)} calls", f"{len(problems)} failed or cut off"]
+        slowest = max((call for call in self.activity_calls if now - call.get("time", 0) < 3600),
+                      key=lambda call: call.get("seconds", 0), default=None)
+        parts = [f"Last hour: {len(hour)} calls", f"{problems} failed or cut off"]
         if slowest and slowest.get("seconds", 0) >= 1:
             parts.append(f"longest {span(slowest['seconds'])} ({slowest.get('tool')})")
         self.activity_summary.configure(text="  ·  ".join(parts))
-        self.rail.badge("activity", str(len(problems)) if problems else "", "error")
 
     # ---------------------------------------------------------------- usage
 
@@ -939,6 +989,11 @@ class Dashboard:
                                        font=(self.fonts["ui"], 10, "bold"))
         self.machine_banner.bind("<Configure>", lambda event: self.machine_banner.configure(
             wraplength=max(ui.px(300), event.width - ui.px(30))))
+        self.machine_errors = tk.Label(page, text="", anchor="w", justify="left", padx=ui.px(14), pady=ui.px(8),
+                                       font=(self.fonts["ui"], 10, "bold"), foreground=ui.STATES["error"][0],
+                                       background=ui.STATES["error"][1])
+        self.machine_errors.bind("<Configure>", lambda event: self.machine_errors.configure(
+            wraplength=max(ui.px(300), event.width - ui.px(30))))
         # First what can be started (and what limits it), then the cards, then every Unity process.
         self.capacity = ttk.Label(page, text="", style="TLabel", font=(self.fonts["display"], 13),
                                   wraplength=ui.px(900), justify="left")
@@ -1027,12 +1082,28 @@ class Dashboard:
             return
         try:
             self.render_performance(self.performance_future.result())
-        except Exception as error:  # noqa: BLE001
-            self.room_line.configure(text=f"Memory sample failed: {error}", foreground=ui.STATES["error"][0])
+        except Exception as error:  # noqa: BLE001 - shown on both pages; the next poll retries
+            since = datetime.fromtimestamp(self.last_sample_at).strftime("%H:%M:%S") if getattr(
+                self, "last_sample_at", None) else None
+            self.show_sample_errors({"Machine sample": f"{error}. " + (
+                f"Figures are from {since}; retrying every 5 s." if since else "Retrying every 5 s.")})
         self.performance_future = None
         self.root.after(5000, self.poll_performance)
 
+    def show_sample_errors(self, errors):
+        """A visible line on Overview's memory card and the Machine page for each part of the sample that failed."""
+        text = "\n".join(f"{section} unavailable: {message}" for section, message in (errors or {}).items())
+        self.sample_error.configure(text=text)
+        self.machine_errors.configure(text=text)
+        if text:
+            self.sample_error.pack(anchor="w", fill="x", pady=(0, ui.px(8)), before=self.overview_meters["ram"][0])
+            self.machine_errors.pack(fill="x", pady=(0, ui.px(12)), before=self.capacity)
+        else:
+            self.sample_error.pack_forget()
+            self.machine_errors.pack_forget()
+
     def render_performance(self, sample):
+        self.show_sample_errors(sample.get("errors"))
         total, free = sample["total_ram"] / GIB, sample["available_ram"] / GIB
         used = total - free
         low = free < 2.0
@@ -1047,7 +1118,8 @@ class Dashboard:
         cpu_text = (f"CPU  {cpu:.0f}% of {sample['logical_cpus']} logical processors" if cpu is not None
                     else "CPU  measuring…")
 
-        # Overview: what can be started, RAM, reserved memory and the discrete GPU (the one with the most VRAM).
+        # Overview: what can be started, RAM, reserved memory and the discrete GPU (the one with the most VRAM among
+        # GPUs Windows reports as not integrated; a GPU of unknown type is never shown as the discrete one).
         room_level = words.get("room_level", "ok")
         self.room_line.configure(text=words["room_short"], foreground=ui.STATES[room_level][0])
         # The summary already says it; the card repeats it only when it is a warning.
@@ -1058,10 +1130,11 @@ class Dashboard:
         self.show_summary("room", words["room_short"], room_level)
         overview = {"ram": (ram_text, used / max(1, total), ram_colour), "commit": (commit_text, commit_fraction, None)}
         gpus = sample["gpus"]
-        discrete = max(gpus, key=lambda adapter: adapter["dedicated_max"], default=None)
+        discrete = max((adapter for adapter in gpus if adapter.get("integrated") is False),
+                       key=lambda adapter: adapter["dedicated_max"], default=None)
         if discrete and (discrete["usage"] or {}).get("Dedicated Usage") is not None:
             value, capacity_bytes = discrete["usage"]["Dedicated Usage"], discrete["dedicated_max"]
-            overview["gpu"] = (f"{discrete['name'].replace('AMD Radeon(TM) ', 'Radeon ')} video memory  "
+            overview["gpu"] = (f"{short_gpu_name(discrete['name'])} video memory  "
                                f"{value / GIB:.1f} of {capacity_bytes / GIB:.1f} GiB", value / max(1, capacity_bytes), None)
         for key, (row, label, meter) in self.overview_meters.items():
             if key in overview:
@@ -1078,7 +1151,8 @@ class Dashboard:
         serious = next((message for level, message in banners if level == "error"), None)
         if serious:
             self.machine_warning.configure(text=serious)
-            self.machine_warning.pack(anchor="w", fill="x", pady=(0, ui.px(8)), after=self.room_line)
+            # Before the RAM row (always packed): room_line is unpacked when there is room, so it can't anchor this.
+            self.machine_warning.pack(anchor="w", fill="x", pady=(0, ui.px(8)), before=self.overview_meters["ram"][0])
         else:
             self.machine_warning.pack_forget()
         ram_level = "error" if low else "warn" if free < 4.0 else "ok"
@@ -1115,8 +1189,8 @@ class Dashboard:
                 continue
             adapter = sample["gpus"][index]
             gpu_words = words["gpus"][index]
-            card.title.configure(text=adapter["name"].replace("AMD Radeon(TM) ", "Radeon ")
-                                 + ("  (integrated)" if gpu_words.get("integrated") else ""))
+            kind = {True: "  (integrated)", False: "", None: "  (type unknown)"}[gpu_words.get("integrated")]
+            card.title.configure(text=short_gpu_name(adapter["name"]) + kind)
             usage = adapter["usage"] or {}
             for (label, meter), field, title, capacity_bytes in zip(
                     fields, ("Dedicated Usage", "Shared Usage"), ("Dedicated", "Shared"),
@@ -1155,7 +1229,7 @@ class Dashboard:
                 self.helper_warning.pack(anchor="w", fill="x", pady=(ui.px(6), 0))
         else:
             self.helper_warning.pack_forget()
-        self.last_sample = sample
+        self.last_sample, self.last_sample_at = sample, time.time()
         self.fill_performance_table()
 
     def fill_performance_table(self):
@@ -1424,9 +1498,19 @@ class Dashboard:
             self.message.set("Windows kept another window focused. Check the target on the taskbar.")
 
     def close(self):
-        for pool in (self.executor, self.controls, self.performance_executor, self.editor_executor):
+        for pool in (self.executor, self.controls, self.performance_executor, self.editor_executor,
+                     self.usage_executor):
             pool.shutdown(wait=False, cancel_futures=True)
         self.root.destroy()
+
+
+def exit_after_window_closed():
+    """Executor workers are not daemon threads: a running first usage scan (minutes) or a slow git or editor call
+    would keep a windowless pythonw alive after the window closed. Nothing left needs finishing (the usage cache is
+    written to a temporary file and renamed), so end the process at once if any worker is still running."""
+    if any(thread.is_alive() and not thread.daemon for thread in threading.enumerate()
+           if thread is not threading.main_thread()):
+        os._exit(0)
 
 
 if __name__ == "__main__":
@@ -1439,3 +1523,4 @@ if __name__ == "__main__":
     root = tk.Tk()
     Dashboard(root)
     root.mainloop()
+    exit_after_window_closed()

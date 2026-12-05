@@ -2,11 +2,18 @@
 
 psutil opens each process separately; with ~1,000 processes that took 6-17 s per refresh and starved the dashboard.
 NtQuerySystemInformation(SystemProcessInformation) returns the whole table in one system call (a few milliseconds).
-Offsets are the documented x64 SYSTEM_PROCESS_INFORMATION layout. Callers fall back to psutil if this fails.
+Offsets are the documented x64 SYSTEM_PROCESS_INFORMATION layout, so processes() reads the table with psutil instead
+(slower, same fields) when Python isn't 64-bit or the system call fails. page_files() has no psutil equivalent: it
+raises OSError and the caller shows the page file as unavailable.
 """
 
 import ctypes
 from ctypes import wintypes
+
+import psutil
+
+NATIVE = ctypes.sizeof(ctypes.c_void_p) == 8  # the offsets below are the x64 layout
+fallback_reason = None  # why the last processes() call used psutil, or None; the dashboard shows it
 
 SYSTEM_PROCESS_INFORMATION = 5
 STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
@@ -27,7 +34,41 @@ def processes():
     "ws" is the working set (what sits in RAM now). "commit" is PagefileUsage, the process's private commit charge
     (Task Manager's "Commit size", .NET's PagedMemorySize64): memory it has reserved that RAM or the page file must
     back. A parked editor can hold 12 GB of commit with a 3 GB working set, so commit is what fills the page file.
+    One system call on 64-bit Python; psutil (one open per process) when that isn't possible or fails.
     """
+    global fallback_reason
+    if NATIVE:
+        try:
+            table = native_processes()
+            fallback_reason = None
+            return table
+        except OSError as error:
+            fallback_reason = str(error)
+    else:
+        fallback_reason = "Python is not 64-bit"
+    return psutil_processes()
+
+
+def psutil_processes():
+    """The same table as native_processes from psutil. Processes it may not read keep zeros. Slow: psutil opens every
+    process (seconds per call with ~1,000 processes), so it is only the fallback."""
+    result = {}
+    for process in psutil.process_iter(["name", "ppid", "create_time", "cpu_times", "memory_info"]):
+        info = process.info
+        memory, times = info.get("memory_info"), info.get("cpu_times")
+        result[process.pid] = {
+            "name": info.get("name") or ("Idle" if process.pid == 0 else ""), "ppid": info.get("ppid") or 0,
+            # On Windows psutil's rss is the working set and vms is PagefileUsage (private commit).
+            "ws": getattr(memory, "wset", getattr(memory, "rss", 0)) if memory else 0,
+            "commit": getattr(memory, "private", getattr(memory, "vms", 0)) if memory else 0,
+            "cpu": (times.user + times.system) if times else 0.0,
+            "created": info.get("create_time") or 0.0,
+        }
+    return result
+
+
+def native_processes():
+    """processes() from one NtQuerySystemInformation call (x64 layout only)."""
     size = 1 << 20
     for _ in range(8):
         buffer = (ctypes.c_byte * size)()
@@ -76,6 +117,8 @@ def page_files():
     The same numbers as Win32_PageFileUsage without starting WMI. SYSTEM_PAGEFILE_INFORMATION (x64): NextEntryOffset,
     TotalSize, TotalInUse, PeakUsage (ULONGs, in pages), then the file name as a UNICODE_STRING at 0x10.
     """
+    if not NATIVE:
+        raise OSError("page files are read with the x64 layout only")
     size = 4096
     for _ in range(4):
         buffer = (ctypes.c_byte * size)()

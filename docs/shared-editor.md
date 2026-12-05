@@ -54,8 +54,9 @@ one, from the main checkout or a worktree (the UI tools use the same editor).
 ## Turn end frees the editor and players
 
 `turn_end.py`, called from the session hook on a chat's Stop, Interrupt and SessionEnd events, frees what that chat
-holds as soon as it stops working: its editor lease ends (and Play mode stops if it held the lease and the editor is
-playing), and its players' watchdogs stop them within ~3 s ([Players: Stopping](players.md#stopping)). Claude Code has no
+holds as soon as it stops working: its editor lease ends (and Play mode stops if it still held a live lease and the
+editor is playing; a lease that already expired or lapsed as idle only has its record cleared, because the editor may
+belong to another chat by then), and its players' watchdogs stop them within ~3 s ([Players: Stopping](players.md#stopping)). Claude Code has no
 interrupt hook; a turn the user stops with Esc is freed when the next message arrives (UserPromptSubmit: the session was
 still Working and the transcript ends with Claude Code's "[Request interrupted by user" marker; `shell_edits.py`). A
 message sent mid-turn has no marker and frees nothing. A permission

@@ -45,10 +45,21 @@ def visible_windows():
     return result
 
 
+START_TOLERANCE = 1.0  # seconds; start times from different sources differ by rounding (as in performance.sample)
+
+
+def same_process(pid, started_at):
+    """True if pid is still the process that started at started_at (a reused pid starts at another time)."""
+    try:
+        return abs(psutil.Process(pid).create_time() - started_at) <= START_TOLERANCE
+    except psutil.Error:
+        return False
+
+
 def jump_to_window(window):
     hwnd = window["hwnd"]
     pid = window["pid"]
-    if owner(hwnd) != pid or psutil.Process(pid).create_time() != window["started_at"]:
+    if owner(hwnd) != pid or not same_process(pid, window["started_at"]):
         raise RuntimeError("The window has closed or changed. Refresh and try again.")
     if USER.IsIconic(hwnd):
         USER.ShowWindow(hwnd, 9)

@@ -136,6 +136,12 @@ import edit_owners
 ME, THEM = {"pid": 10, "started": 100.0}, {"pid": 20, "started": 200.0}
 
 
+@pytest.fixture(autouse=True)
+def _private_patch_log(tmp_path, monkeypatch):
+    """Patch commits made by tests are recorded in a throwaway file, never the broker's real .sessions."""
+    monkeypatch.setattr(edit_owners, "PATCH_COMMITS", tmp_path / "patch-commits-default.jsonl")
+
+
 def _shared_file(repo):
     log = repo / "LOG.md"
     log.write_text("# Log\n\n- old entry\n" + "".join(f"- filler {n}\n" for n in range(12)), encoding="utf-8")
@@ -247,3 +253,205 @@ def test_an_esc_interrupt_is_seen_and_a_mid_turn_message_is_not(tmp_path):
     assert shell_edits.was_interrupted(_transcript(tmp_path, _user("[Request interrupted by user]"), _user("next")))
     assert not shell_edits.was_interrupted(_transcript(tmp_path, _user("do it"), tool_result, _user("also this")))
     assert not shell_edits.was_interrupted(tmp_path / "missing.jsonl")
+
+
+# --- Staged deletions, path casing, -U0 patches, patch commits (commit.py, edit_owners.py) ----------------------------
+
+def test_a_path_staged_as_deleted_is_committed_as_a_deletion_and_kept(repo, tmp_path):
+    (repo / "local.json").write_text("{}", encoding="utf-8")
+    tool = tmp_path / "Sub"
+    tool.mkdir()
+    git(tool, "init", "-b", "main")
+    (tool / "x.py").write_text("", encoding="utf-8")
+    git(tool, "add", "-A")
+    git(tool, "commit", "-q", "-m", "sub")
+    git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(tool), "tools/Sub")
+    git(repo, "add", "local.json")
+    git(repo, "commit", "-q", "-m", "track")
+    git(repo, "rm", "-q", "--cached", "local.json", "tools/Sub")  # the user's staged deletions; files stay on disk
+    result = commit.commit(repo, ["local.json", "tools/Sub", ".gitmodules"], "drop them", me=None)
+    assert result["committed"] and sorted(result["staged_deletions"]) == ["local.json", "tools/Sub"]
+    assert "keeps the files on disk" in result["note"]
+    tree = git(repo, "ls-tree", "-r", "--name-only", "HEAD").split()
+    assert "local.json" not in tree and "tools/Sub" not in tree
+    assert (repo / "local.json").is_file() and (repo / "tools" / "Sub" / "x.py").is_file()
+    assert "local.json" not in git(repo, "ls-files").split()  # the shared index keeps the deletion
+
+
+def test_a_path_in_another_case_commits_the_tracked_file(repo):
+    (repo / "Assets" / "A.cs").write_text("class A { int changed; }\n", encoding="utf-8")
+    result = commit.commit(repo, ["assets/a.cs"], "case", me=None)
+    assert result["committed"] and result["case_resolved"] == {"assets/a.cs": "Assets/A.cs"}
+    assert "changed" in git(repo, "show", "HEAD:Assets/A.cs")
+    (repo / "Assets" / "A.cs").write_text("class A { int again; }\n", encoding="utf-8")
+    assert commit.commit(repo, [str(repo / "ASSETS")], "folder", me=None)["committed"]
+
+
+def test_a_zero_context_patch_applies(repo, tmp_path):
+    log = _shared_file(repo)
+    # A hunk in the middle of the file: git apply only takes a zero-context hunk there with --unidiff-zero.
+    log.write_text(log.read_text(encoding="utf-8").replace("- filler 6\n", "- filler 6\n- MY entry mid\n"),
+                   encoding="utf-8")
+    full = subprocess.run(["git", "-C", str(repo), "diff", "-U0", "--", "LOG.md"], capture_output=True, text=True,
+                          check=True).stdout
+    hunks = full.split("\n@@")
+    mine = hunks[0] + "".join("\n@@" + h for h in hunks[1:] if "MY entry" in h)
+    patch = tmp_path / "mine0.patch"
+    patch.write_text(mine if mine.endswith("\n") else mine + "\n", encoding="utf-8")
+    result = commit.commit(repo, [], "my entry only, -U0", patch=patch, me=ME)
+    committed = git(repo, "show", "HEAD:LOG.md")
+    assert result["committed"] and "- filler 6\n- MY entry mid\n" in committed and "THEIR" not in committed
+    assert "THEIR entry" in log.read_text(encoding="utf-8")
+
+
+def test_a_patch_commit_keeps_the_other_chats_lines_protected(repo, tmp_path, monkeypatch):
+    log = _shared_file(repo)
+    monkeypatch.setattr(edit_owners, "PATCH_COMMITS", tmp_path / "patch-commits.jsonl")
+    now = int(_time.time())
+    rows = [{"time": now + 5, "session": "theirs12", "source": "claude", "file": str(log), "chat": THEM}]
+    monkeypatch.setattr(edit_owners, "_edits", lambda: rows)
+    full = subprocess.run(["git", "-C", str(repo), "diff", "--", "LOG.md"], capture_output=True, text=True,
+                          check=True).stdout
+    hunks = full.split("\n@@")
+    patch = tmp_path / "mine.patch"
+    patch.write_text(hunks[0] + "".join("\n@@" + h for h in hunks[1:] if "MY entry" in h) + "\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", f"{now + 10} +0000")  # the patch commit lands after their edit
+    assert commit.commit(repo, [], "my hunk", patch=patch, me=ME)["committed"]
+    with pytest.raises(RuntimeError, match="theirs12"):  # their leftover line is still theirs
+        commit.commit(repo, ["LOG.md"], "whole file", me=ME)
+    head = git(repo, "rev-parse", "HEAD")
+    # The same patch commit made by them would have cleared their edit.
+    assert edit_owners.foreign_edits(repo, ["LOG.md"], ME, patches={head: {"files": {"log.md"}, "chat": THEM}}) == []
+
+
+def test_a_deleted_file_logged_in_another_case_finds_its_last_commit(repo, monkeypatch):
+    now = int(_time.time())
+    (repo / "Assets" / "Gone.cs").write_text("class Gone {}\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", f"{now + 10} +0000")
+    git(repo, "commit", "-q", "-m", "gone")
+    (repo / "Assets" / "Gone.cs").unlink()
+    rows = [{"time": now + 5, "file": str(repo / "assets" / "gone.cs"), "chat": THEM}]
+    assert edit_owners.foreign_edits(repo, ["Assets"], ME, edits=rows, patches={}) == []
+
+
+# --- Shell edit attribution (shell_edits.py) ---------------------------------------------------------------------------
+
+@pytest.fixture
+def shell_log(tmp_path, monkeypatch):
+    import compile_status
+
+    monkeypatch.setattr(compile_status, "EDITS", tmp_path / "edits.jsonl")
+    monkeypatch.setattr(shell_edits, "STAMPS", tmp_path / "shell")
+    return compile_status
+
+
+def test_parallel_shell_calls_keep_their_own_stamps(repo, shell_log):
+    now = _time.time()
+    shell_edits.before("s1", now=now - 100, tool_use_id="early")
+    shell_edits.before("s1", now=now, tool_use_id="late")  # a parallel call doesn't overwrite the first stamp
+    (repo / "mid.txt").write_text("written between the two starts", encoding="utf-8")
+    os.utime(repo / "mid.txt", (now - 50, now - 50))
+    assert shell_edits.after("s1", "claude", repo, ME, tool_use_id="late") == []
+    assert [p.name for p in shell_edits.after("s1", "claude", repo, ME, tool_use_id="early")] == ["mid.txt"]
+
+
+def test_a_shell_call_without_its_stamp_records_nothing(repo, shell_log):
+    shell_edits.before("s2", tool_use_id="other")
+    (repo / "new.txt").write_text("x", encoding="utf-8")
+    assert shell_edits.after("s2", "claude", repo, ME, tool_use_id="mine", wait=0) == []
+    shell_edits.before("s2")
+    assert [p.name for p in shell_edits.after("s2", "claude", repo, ME)] == ["new.txt"]
+    assert shell_edits.after("s2", "claude", repo, ME, wait=0) == []  # a stamp is used once
+
+
+def test_unity_churn_is_never_attributed(repo, shell_log):
+    shell_edits.before("s3", tool_use_id="t")
+    for relative in ("Assets/A.cs.meta", "Library/x.txt", "ProjectSettings/p.asset", "Packages/packages-lock.json",
+                     "Temp/t.txt", "Logs/l.log", "UserSettings/u.asset", "Assets/Mine.cs"):
+        (repo / relative).parent.mkdir(parents=True, exist_ok=True)
+        (repo / relative).write_text("x", encoding="utf-8")
+    assert [p.name for p in shell_edits.after("s3", "claude", repo, ME, tool_use_id="t")] == ["Mine.cs"]
+
+
+def test_overlapping_shell_commands_only_warn(repo, monkeypatch):
+    log = _shared_file(repo)
+    now = _time.time() + 5
+    mine = {"time": now + 4, "since": now, "file": str(log), "chat": ME, "via": "shell"}
+    theirs = {"time": now + 3, "since": now + 1, "session": "theirs34", "file": str(log), "chat": THEM, "via": "shell"}
+    monkeypatch.setattr(edit_owners, "_edits", lambda: [theirs, mine])
+    result = commit.commit(repo, ["LOG.md"], "overlap", me=ME)
+    assert result["committed"] and "theirs34" in result["ambiguous_edits"][0]
+    later = dict(theirs, since=now + 20, time=now + 21)  # their command ran after mine: theirs alone
+    (repo / "LOG.md").write_text("changed again\n", encoding="utf-8")
+    monkeypatch.setattr(edit_owners, "_edits", lambda: [theirs, mine, later])
+    with pytest.raises(RuntimeError, match="theirs34"):
+        commit.commit(repo, ["LOG.md"], "not this time", me=ME)
+
+
+
+def test_a_long_command_does_not_claim_another_chats_shorter_script(repo, shell_log):
+    import json as _json
+
+    now = _time.time()
+    shell_edits.before("long", now=now - 100, tool_use_id="test-run")  # my long test run starts
+    (repo / "theirs.md").write_text("their script's edit", encoding="utf-8")
+    (repo / "mine.txt").write_text("my run's output", encoding="utf-8")
+    row = {"time": now - 10, "since": now - 20, "file": str(repo / "theirs.md"), "chat": THEM, "via": "shell"}
+    shell_log.EDITS.write_text(_json.dumps(row) + "\n", encoding="utf-8")  # their whole command ran inside mine
+    assert [p.name for p in shell_edits.after("long", "claude", repo, ME, tool_use_id="test-run")] == ["mine.txt"]
+
+
+def test_a_deletion_staged_under_a_named_folder_is_refused(repo):
+    (repo / "Docs").mkdir()
+    (repo / "Docs" / "a.md").write_text("a", encoding="utf-8")
+    (repo / "Docs" / "b.md").write_text("b", encoding="utf-8")
+    git(repo, "add", "Docs")
+    git(repo, "commit", "-q", "-m", "docs")
+    git(repo, "rm", "-q", "--cached", "Docs/b.md")  # another chat's staged removal under my folder
+    (repo / "Docs" / "a.md").write_text("mine", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Docs/b.md"):
+        commit.commit(repo, ["Docs"], "my docs", me=None)
+    assert "Docs/b.md" not in git(repo, "ls-files").split()  # their staged deletion is untouched
+    result = commit.commit(repo, ["Docs/a.md", "Docs/b.md"], "named", me=None)
+    assert result["committed"] and result["staged_deletions"] == ["Docs/b.md"]
+
+# --- install.py claude-hooks keeps other hooks ------------------------------------------------------------------------
+
+def test_claude_hooks_replace_only_this_brokers_and_stale_items(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    (tmp_path / ".claude").mkdir()
+    other = tmp_path / "OtherBroker" / "session_hook.py"
+    other.parent.mkdir()
+    other.write_text("", encoding="utf-8")
+    ours = f"\"python\" \"{(install.HERE / 'session_hook.py').as_posix()}\" --source claude"
+    entry = {"matcher": "x", "hooks": [{"type": "command", "command": "notify.exe"},
+                                      {"type": "command", "command": f"python \"{other.as_posix()}\""},
+                                      {"type": "command", "command": "python C:/Gone/Broker/session_hook.py"},
+                                      {"type": "command", "command": ours}]}
+    (tmp_path / ".claude" / "settings.json").write_text(json.dumps({"hooks": {"Stop": [entry]}}), encoding="utf-8")
+    install.claude_hooks(write=True)
+    stop = json.loads((tmp_path / ".claude" / "settings.json").read_text(encoding="utf-8"))["hooks"]["Stop"]
+    assert stop[0] == {"matcher": "x", "hooks": entry["hooks"][:2]}  # the user's hook and a live other copy stay
+    assert len(stop) == 2 and "session_hook.py" in stop[1]["hooks"][0]["command"]
+
+
+# --- The edit log trim (compile_status.py) ----------------------------------------------------------------------------
+
+def test_the_edit_log_trim_keeps_rows_the_guard_needs(repo, tmp_path, monkeypatch):
+    import compile_status
+
+    monkeypatch.setattr(compile_status, "EDITS", tmp_path / "edits.jsonl")
+    monkeypatch.setattr(compile_status, "TRIM_MARK", tmp_path / "edits.trimmed")
+    monkeypatch.setattr(compile_status, "MAX_EDIT_LOG", 100)
+    monkeypatch.setattr(compile_status, "KEEP_NEWEST", 1)
+    monkeypatch.setattr(edit_owners, "PATCH_COMMITS", tmp_path / "patch-commits.jsonl")
+    now = _time.time()
+    old = [{"time": now - 3600, "file": str(repo / "Assets" / "A.cs"), "chat": THEM, "worktree": str(repo)},  # committed
+           {"time": now + 60, "file": str(repo / "Assets" / "B.cs"), "chat": THEM, "worktree": str(repo)},  # still open
+           {"time": now - 3600, "file": str(repo / "Assets" / "C.cs"), "worktree": str(repo)}]  # no chat
+    compile_status.EDITS.write_text("".join(json.dumps(row) + "\n" for row in old) + "{\"newest\": 1}\n",
+                                    encoding="utf-8")
+    compile_status.record_edit("s", "claude", repo, repo / "Assets" / "D.cs", ME)
+    rows = [json.loads(line) for line in compile_status.EDITS.read_text(encoding="utf-8").splitlines()]
+    assert [row.get("file", "").rsplit("\\", 1)[-1].rsplit("/", 1)[-1] for row in rows] == ["B.cs", "", "D.cs"]

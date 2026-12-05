@@ -85,17 +85,22 @@ import worker, and a fresh worktree's first import is slow, so a few editors can
 Every path below comes from your own machine: `install.py` writes the configs from the Python that runs it and from
 where this folder sits, and never needs editing by hand. Run it with the Python you installed `requirements.txt` into.
 
-1. Put this folder in your Unity repository's main checkout, for example at `tools/WorktreeBroker`, and run
-   `python -m pip install -r requirements.txt`. A git submodule keeps it updatable:
-   `git submodule add https://github.com/Cheesewizard/WorktreeBroker.git tools/WorktreeBroker`. The broker then treats
-   the superproject (your game) as the project, and changes to the broker itself are committed inside the submodule.
-2. Add the Unity package to `Packages/manifest.json`:
-   `"com.philipigo.worktreebroker": "file:../tools/WorktreeBroker/unity-package"` (see `unity-package/README.md`).
-3. `python install.py config`. It writes `routes.json` (the main route is the checkout this folder is in, pinned to the
-   branch it's on now) and a minimal `project.json`, and keeps files that already exist. Both are optional: without
-   `routes.json` the broker works out the same main route by itself, and without `project.json` it runs with defaults.
-4. Register the broker with your chats. Both commands point at the **main checkout's** copy of `broker.py`, so every
-   worktree runs the same broker code:
+1. Get this folder and run `python -m pip install -r requirements.txt`. Two layouts work:
+   - **Inside the game** (simplest): a submodule in the game's main checkout,
+     `git submodule add https://github.com/Cheesewizard/WorktreeBroker.git tools/WorktreeBroker`. The broker treats the
+     superproject (your game) as the project, and broker changes are committed inside the submodule.
+   - **Standalone** (the broker in its own clone outside the game, handy when you work on the broker itself; one
+     clone serves one game): clone it anywhere, for
+     example `C:/Tools/WorktreeBroker`. It can't guess the project from where it sits, so step 3 needs `--project`.
+2. Add the Unity package to `Packages/manifest.json`: `"com.philipigo.worktreebroker": "file:../tools/WorktreeBroker/unity-package"`
+   inside the game, or the absolute path for a standalone clone (`"file:C:/Tools/WorktreeBroker/unity-package"`). See
+   `unity-package/README.md`.
+3. `python install.py config` (standalone: `python install.py config --project <your game's main checkout>`). It writes
+   `routes.json` (the main route, pinned to the branch the game is on now) and a minimal `project.json`, and keeps files
+   that already exist. Inside the game both are optional: without `routes.json` the broker works out the same main route
+   by itself, and without `project.json` it runs with defaults. A standalone clone needs `routes.json`.
+4. Register the broker with your chats. Both commands point at this folder's `broker.py`, so every worktree of the
+   game runs the same broker code:
    - Claude Code: `python install.py claude` writes the broker into the main checkout's `.mcp.json`, the hook that
      refuses direct Unity MCP calls into `.claude/settings.json`, and the `worktree-broker` skill (how to hold the
      editor and players only while in use, and how to resolve refusals, leases and shared-file commits) into

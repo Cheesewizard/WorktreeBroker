@@ -43,13 +43,15 @@ def main():
         if event == "PreToolUse" and payload.get("tool_name") in {"Bash", "PowerShell"}:
             from shell_edits import before
 
-            before(payload.get("session_id"))  # shell_edits.py: what this command changes is recorded after it
+            # shell_edits.py: what this command changes is recorded after it. Keyed per tool call, so parallel
+            # shell calls keep their own start times.
+            before(payload.get("session_id"), tool_use_id=payload.get("tool_use_id"))
             return
         if event == "PostToolUse" and payload.get("tool_name") in {"Bash", "PowerShell"}:
             from edit_owners import chat_identity
             from shell_edits import after
 
-            after(payload.get("session_id"), args.source, root, chat_identity())
+            after(payload.get("session_id"), args.source, root, chat_identity(), tool_use_id=payload.get("tool_use_id"))
             return
         if event == "UserPromptSubmit" and _interrupted(payload, root):
             # Esc ends a turn with no hook; free what it held before the new turn starts (shell_edits.py).

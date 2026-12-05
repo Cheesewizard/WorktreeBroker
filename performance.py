@@ -29,9 +29,9 @@ def adapters():
 
 
 def matched_adapters(usage):
-    """Each GPU with its memory counters. DXGI can list one physical GPU under several LUIDs (the 780M iGPU shows up
-    four times, only one with counters); a copy without counters is dropped when a sibling with the same hardware id
-    has them. Identical physical GPUs that each have counters stay separate."""
+    """Each GPU with its memory counters. DXGI can list one physical GPU under several LUIDs (an integrated GPU can
+    show up several times, only one copy with counters); a copy without counters is dropped when a sibling with the
+    same hardware id has them. Identical physical GPUs that each have counters stay separate."""
     matched = [dict(adapter, usage=usage.get(adapter["luid"])) for adapter in adapters()]
     counted = {adapter["hardware"] for adapter in matched if adapter["usage"] is not None}
     kept, seen = [], set()
@@ -67,59 +67,92 @@ def system_counters():
         pdh.CloseQuery(query)
 
 
+# GPU memory counters: one PDH query kept open between samples, with a wildcard-instance counter per category and field.
+# PDH expands a wildcard instance at every CollectQueryData, so a GPU process started after the dashboard opened appears
+# (and one that exited disappears) without re-enumerating. Enumerating instances (EnumObjectItems) returns a cached list
+# unless refreshed, and adding a counter per instance on a fresh query every sample took ~1.7 s on a busy machine.
+GPU_FIELDS = ("Dedicated Usage", "Shared Usage")
+_gpu_query = {"query": None, "counters": []}
+
+
+def _gpu_counters(pdh):
+    if _gpu_query["query"] is None:
+        query = pdh.OpenQuery()
+        counters = []
+        try:
+            for category in ("GPU Adapter Memory", "GPU Process Memory"):
+                for field in GPU_FIELDS:
+                    path = pdh.MakeCounterPath((None, category, "*", None, -1, field))
+                    counters.append((category, field, pdh.AddCounter(query, path)))
+        except pdh.error:
+            pdh.CloseQuery(query)
+            raise
+        _gpu_query.update(query=query, counters=counters)
+    return _gpu_query["query"], _gpu_query["counters"]
+
+
+def close_gpu_query():
+    try:
+        import win32pdh as pdh
+    except ImportError:
+        return
+    if _gpu_query["query"] is not None:
+        try:
+            pdh.CloseQuery(_gpu_query["query"])
+        except pdh.error:
+            pass
+    _gpu_query.update(query=None, counters=[])
+
+
+def gpu_usage_from_instances(values):
+    """{(category, field): {instance: bytes}} to (per adapter luid, per pid summed over adapters, per (pid, luid)).
+    Pure: tested. An instance missing from one field's array leaves that field out ("unavailable", not zero)."""
+    totals = {}
+    for (category, field), instances in values.items():
+        for instance, value in instances.items():
+            match = re.match(r"pid_(\d+)_", instance)
+            luid = re.search(r"luid_0x([0-9a-f]+)_0x([0-9a-f]+)", instance, re.I)
+            if category == "GPU Process Memory" and not match:
+                continue
+            if category == "GPU Adapter Memory" and not luid:
+                continue
+            adapter = tuple(int(part, 16) for part in luid.groups()) if luid else None
+            key = ("process", int(match[1]), adapter) if match else ("adapter", adapter)
+            counts = totals.setdefault(key, {})
+            counts[field] = counts.get(field, 0) + value
+    adapters_usage, by_pid, by_pid_adapter = {}, {}, {}
+    for key, value in totals.items():
+        if key[0] == "process":
+            _, pid, adapter = key
+            by_pid_adapter[pid, adapter] = value
+            summed = by_pid.setdefault(pid, {})
+            for field, amount in value.items():
+                summed[field] = summed.get(field, 0) + amount
+        else:
+            adapters_usage[key[1]] = value
+    return adapters_usage, by_pid, by_pid_adapter
+
+
 def gpu_memory():
-    """(per adapter luid, per pid summed over adapters, per (pid, luid)) dedicated and shared usage in bytes."""
+    """(per adapter luid, per pid summed over adapters, per (pid, luid)) dedicated and shared usage in bytes. Raises
+    pdh.error when the counters can't be read (the query is reopened on the next call)."""
     try:
         import win32pdh as pdh
     except ImportError:
         return {}, {}, {}
-
-    query = pdh.OpenQuery()
     try:
-        counters = []
-        for category in ("GPU Adapter Memory", "GPU Process Memory"):
-            _, instances = pdh.EnumObjectItems(None, None, category, pdh.PERF_DETAIL_WIZARD)
-            for instance in set(instances):
-                match = re.match(r"pid_(\d+)_", instance)
-                luid = re.search(r"luid_0x([0-9a-f]+)_0x([0-9a-f]+)", instance, re.I)
-                if category == "GPU Process Memory" and not match:
-                    continue
-                if category == "GPU Adapter Memory" and not luid:
-                    continue
-                adapter = tuple(int(part, 16) for part in luid.groups()) if luid else None
-                key = ("process", int(match[1]), adapter) if match else ("adapter", adapter)
-                for field in ("Dedicated Usage", "Shared Usage"):
-                    path = pdh.MakeCounterPath((None, category, instance, None, 0, field))
-                    try:
-                        counters.append((key, field, pdh.AddCounter(query, path)))
-                    except pdh.error:
-                        continue
-        if not counters:
-            return {}, {}, {}
+        query, counters = _gpu_counters(pdh)
         pdh.CollectQueryData(query)
-        totals = {}
-        for key, field, counter in counters:
+        values = {}
+        for category, field, counter in counters:
             try:
-                _, value = pdh.GetFormattedCounterValue(counter, pdh.PDH_FMT_LARGE)
+                values[category, field] = pdh.GetFormattedCounterArray(counter, pdh.PDH_FMT_LARGE)
             except pdh.error:
-                continue
-            counts = totals.setdefault(key, {})
-            counts[field] = counts.get(field, 0) + value
-        adapters_usage, by_pid, by_pid_adapter = {}, {}, {}
-        for key, value in totals.items():
-            if key[0] == "process":
-                _, pid, adapter = key
-                by_pid_adapter[pid, adapter] = value
-                summed = by_pid.setdefault(pid, {})
-                for field, amount in value.items():
-                    summed[field] = summed.get(field, 0) + amount
-            else:
-                adapters_usage[key[1]] = value
-        return adapters_usage, by_pid, by_pid_adapter
+                values[category, field] = {}  # no instance right now (no GPU process, or counters still starting)
     except pdh.error:
-        return {}, {}, {}
-    finally:
-        pdh.CloseQuery(query)
+        close_gpu_query()
+        raise
+    return gpu_usage_from_instances(values)
 
 
 GPU_USERS_SHOWN = 6
@@ -214,8 +247,8 @@ def gpu_users(by_pid_adapter, table, label=None):
 
 # Rough sizes for the "room for" line (a mid-sized Unity 6 project). Two budgets, because Windows pages or refuses on
 # either: RAM in use (working set: an editor ~5 GiB with its workers, a player ~1 GiB) and reserved memory (private
-# commit, which RAM plus the page file must back: measured 2026-11-16, the Landgrab editor held 12.3 GB with a 2.9 GB
-# working set, and a Landgrab build 2.9 GB). The broker's launch check keeps 2 GiB RAM free for a player; the commit
+# commit, which RAM plus the page file must back: a mid-sized project's editor was measured holding about 12 GB with a
+# 3 GB working set, and its player about 3 GB). The broker's launch check keeps 2 GiB RAM free for a player; the commit
 # budget keeps 4 GiB spare, because running out of commit is what grows the page file and fills the disk.
 EDITOR_GIB = 5.0
 PLAYER_GIB = 1.0
@@ -225,8 +258,8 @@ PLAYER_COMMIT_GIB = 3.0
 COMMIT_RESERVE_GIB = 4.0
 GIB = 2 ** 30
 
-# Free space on the page file's drive: below these the Machine page warns in red / cautions. A full C: broke the voice
-# line cache, the compile check and pytest's temp files on 2026-11-16, after the page file grew to 47 GB.
+# Free space on the page file's drive: below these the Machine page warns in red / cautions. A full system drive
+# breaks caches, compile checks and temp files, and a page file grown under commit pressure can fill it.
 DISK_LOW_GIB = 10.0
 DISK_CAUTION_GIB = 25.0
 # A page file bigger than RAM has grown under commit pressure; it only shrinks after a restart.
@@ -246,24 +279,31 @@ PLAYER_NAMES = {name.lower() for name in PROJECT.get("process_names", {}).get("p
 # never counts another process's time. Percentages are of the whole machine (all logical processors), like Task
 # Manager, and average over the time since the previous sample (5 s while the Overview or Machine page is open).
 LOGICAL_CPUS = os.cpu_count() or 1
-_previous = {"at": None, "cpu": {}}
+MIN_CPU_INTERVAL = 0.5  # closer samples (a page opened while a poll is due) reuse the last figures
+_previous = {"at": None, "cpu": {}, "result": {}, "machine": None}
 
 
 def _cpu_percents(table):
-    """{pid: percent of the machine since the previous sample}; empty on the first sample."""
+    """({pid: percent of the machine since the previous sample}, fresh). Empty on the first sample. A sample under
+    MIN_CPU_INTERVAL after the last one returns the last figures (fresh False) and keeps the older baseline, so opening
+    a page right after a poll doesn't turn CPU back into "measuring"."""
     now = time.monotonic()
-    current = {pid: (info["created"], info.get("cpu", 0.0)) for pid, info in table.items()}
     before, at = _previous["cpu"], _previous["at"]
+    if at is not None and now - at < MIN_CPU_INTERVAL:
+        return _previous["result"], False
+    current = {pid: (info["created"], info.get("cpu", 0.0)) for pid, info in table.items()}
     _previous.update(at=now, cpu=current)
-    if at is None or now - at < 0.5:
-        return {}
+    if at is None:
+        _previous["result"] = {}
+        return {}, True
     budget = (now - at) * LOGICAL_CPUS
     result = {}
     for pid, (created, cpu) in current.items():
         old = before.get(pid)
         used = cpu - old[1] if old and old[0] == created else cpu if created and created >= time.time() - (now - at) else 0.0
         result[pid] = max(0.0, min(100.0, used / budget * 100))
-    return result
+    _previous["result"] = result
+    return result, True
 
 
 def _project(pid):
@@ -384,17 +424,32 @@ def page_file_sample(total_ram):
 
 def sample(rows):
     """Memory snapshot for the Machine page. One process-table call (working set and commit of every process), one
-    page-file call, a few perf counters and a disk-free call: no per-process opens and no WMI."""
+    page-file call, a few perf counters and a disk-free call: no per-process opens and no WMI.
+
+    Each section is read on its own: a section that fails is left empty (shown as unavailable) and its error goes in
+    "errors" ({section: message}), so a GPU counter failure doesn't stop RAM, commit or CPU from updating."""
     import procs
 
+    errors = {}
+
+    def section(name, read, empty):
+        try:
+            return read()
+        except Exception as error:  # noqa: BLE001 - reported per section, never fatal for the rest
+            errors[name] = str(error) or type(error).__name__
+            return empty
+
     memory = psutil.virtual_memory()
-    gpu, gpu_by_pid, gpu_by_pid_adapter = gpu_memory()
-    table = procs.processes()
-    cpu = _cpu_percents(table)
-    # psutil keeps its own previous reading; its first call only primes it, so the first sample shows no number.
-    machine_cpu = psutil.cpu_percent(interval=None)
-    if not cpu:
-        machine_cpu = None
+    gpu, gpu_by_pid, gpu_by_pid_adapter = section("GPU memory", gpu_memory, ({}, {}, {}))
+    table = section("Processes", procs.processes, {})
+    if table and procs.fallback_reason:
+        errors["Processes"] = f"read with psutil (slow) because the fast call failed: {procs.fallback_reason}"
+    cpu, fresh = section("CPU", lambda: _cpu_percents(table) if table else ({}, False), ({}, False))
+    # psutil keeps its own previous reading; its first call only primes it, so the first sample shows no number. It is
+    # read only when the per-process figures are new, so both cover the same interval.
+    if fresh:
+        _previous["machine"] = section("CPU", lambda: psutil.cpu_percent(interval=None), None)
+    machine_cpu = _previous["machine"] if cpu else None
 
     groups, cpu_groups = defaultdict(lambda: {"ws": 0, "commit": 0, "count": 0}), defaultdict(float)
     for pid, info in table.items():
@@ -453,14 +508,16 @@ def sample(rows):
             add("Standalone player", info["name"], pid, "not registered")
 
     users = gpu_users(gpu_by_pid_adapter, table)
-    system = system_counters()
+    gpus = section("GPU memory", lambda: [dict(adapter, users=users.get(adapter["luid"], []))
+                                          for adapter in matched_adapters(gpu)], [])
+    system = section("Memory counters", system_counters, {})
     room = room_for(memory.available, system.get("committed"), system.get("commit_limit"))
     room["editors_running"] = sum(1 for item in targets if item["kind"] == "Editor")
     return {
         "total_ram": memory.total, "available_ram": memory.available,
-        "gpus": [dict(adapter, users=users.get(adapter["luid"], [])) for adapter in matched_adapters(gpu)],
-        "targets": targets, "system": system, "room": room,
-        "page_file": page_file_sample(memory.total), "helpers": leftover_helpers(table),
+        "gpus": gpus, "targets": targets, "system": system, "room": room, "errors": errors,
+        "page_file": section("Page file", lambda: page_file_sample(memory.total), {}),
+        "helpers": leftover_helpers(table),
         "top": sorted(groups.items(), key=lambda item: item[1]["commit"], reverse=True)[:6],
         "cpu": machine_cpu, "logical_cpus": LOGICAL_CPUS,
         "top_cpu": sorted(cpu_groups.items(), key=lambda item: item[1], reverse=True)[:5] if cpu else [],
@@ -580,7 +637,8 @@ def describe_gpu(adapter):
         users.append(f"{what}\n  {dedicated} dedicated · {shared} shared")
     if len(listed) > GPU_USERS_SHOWN:
         users.append(f"+{len(listed) - GPU_USERS_SHOWN} more processes")
-    return {"users": users, "integrated": adapter.get("dedicated_max", 0) < GIB, "memory_note": (
+    # Integrated or discrete is Windows' answer (gpu_adapters, DXCore); None means unknown, never guessed from memory.
+    return {"users": users, "integrated": adapter.get("integrated"), "memory_note": (
         "Model residency / spill: unverified.\n"
         "Shared memory is system RAM accessible to this GPU; it does not prove eviction.\n"
         "Process figures can count the same allocation more than once; do not add them together.")}

@@ -3,8 +3,8 @@
 Part of [Worktree Broker for Unity](../README.md).
 
 The build queue lets any chat ask for a player build without opening Unity itself. The main checkout's editor builds the
-requests, one at a time, and the chat gets the result back. It is available on the editor route and on every source
-(worktree) route. The player route doesn't have these tools.
+requests, one at a time, and the chat gets the result back. It is available on every route: the editor route, every
+source (worktree) route and the player route.
 
 ## What it is and why
 
@@ -20,11 +20,11 @@ Builds that you want to drive afterwards use `development: true`. See [Driving a
 
 ## Tools
 
-These tools are on the main editor route and on every source route.
+These tools are on every route (main editor, source and player).
 
 | Tool | Arguments | What it does |
 | --- | --- | --- |
-| `build_player` | `output` (the player's file name alone, for example `MyGame.exe`, which builds into `Builds/Players/<build id>[-label]/`; or an absolute path, which is never cleaned up), `label` (optional folder suffix), `development` (bool, default false), `target` (optional Unity `BuildTarget` name, for example `StandaloneWindows64`) | Queues a build. Waits up to 50 s, then returns the `build_id` and the current state. |
+| `build_player` | `output` (the player's file name alone, for example `MyGame.exe`, which builds into `Builds/Players/<build id>[-label]/`; or an absolute path outside `Builds/Players` and `Builds/Previews`, which is never cleaned up), `label` (optional folder suffix), `development` (bool, default false), `target` (optional Unity `BuildTarget` name, for example `StandaloneWindows64`) | Queues a build. Waits up to 50 s, then returns the `build_id` and the current state. |
 | `build_status` | `build_id` | Waits up to 50 s for the build and returns its state. Call it again to keep waiting. |
 | `build_list` | none | Lists the ten most recent builds and their states. |
 | `build_withdraw` | `build_id` | Removes a request that hasn't started yet. |
@@ -65,7 +65,7 @@ static class ProjectBuild
 }
 ```
 
-This is Landgrab's handler. It pins the target and calls Unity's build itself. The signature must be exactly
+This example handler pins the target and calls Unity's build itself. The signature must be exactly
 `static BuildReport Build(BuildPlayerOptions options)`. Any other shape is reported as a failed build.
 
 - The queue fills in `options` before the call: the enabled scenes from Build Settings, the output path, the requested
@@ -79,9 +79,8 @@ This is Landgrab's handler. It pins the target and calls Unity's build itself. T
 
 ## Where builds go
 
-Builds used to land wherever each chat chose (one folder per experiment, plus a random-hex folder per preview build), and
-nothing deleted them: about 65 GB of 3.8 GB preview players piled up in a day and a half. Now the broker manages two
-folders under `builds.folder` (`project.json`, default `<repo>/Builds`), each with one folder per build named by its
+Player builds are large, and chats build often: left wherever each chat chose, with nothing deleting them, they fill a
+disk within days. So the broker manages two folders under `builds.folder` (`project.json`, default `<repo>/Builds`), each with one folder per build named by its
 build id, so they sort by time and match `build_status`:
 
 | Folder | Holds |
@@ -89,7 +88,8 @@ build id, so they sort by time and match `build_status`:
 | `Previews/<build id>/` | `preview_start`'s cached development players. |
 | `Players/<build id>[-label]/` | `build_player` requests whose `output` is a file name alone. |
 
-Each keeps the newest `builds.keep` folders (default 5). The rest are deleted whenever a build is queued and by the hourly
+Each keeps the newest `builds.keep` of the folders the broker made (default 5). Only folders named by a build id
+(`<build id>` or `<build id>-<label>`) count; the rest of the broker's folders are deleted whenever a build is queued and by the hourly
 housekeeping, except:
 
 - a build that is still queued or building;
@@ -98,8 +98,13 @@ housekeeping, except:
   deleted, which Windows refuses while a file in it is open);
 - any folder with a file named `KEEP` in it. Pinned folders don't count toward the limit.
 
-An absolute `output` anywhere else, and anything else under the builds folder, is never touched. Previews from before this
-change (`Builds/WorktreeBroker/previews/<hex>`) count toward the preview limit, so that folder empties itself.
+A folder you put in `Previews/` or `Players/` by hand (any name that isn't a build id), an absolute `output` outside
+those two folders, and anything else under the builds folder are never touched. An absolute `output` inside `Previews/`
+or `Players/` is refused, because its folder couldn't be told apart from the broker's own; pass the file name alone to
+build there.
+
+The hourly housekeeping also deletes queue result files (`<id>.result.json`, below) older than 7 days, except the one
+behind the preview `preview_start` would hand out.
 
 ## The exchange files
 

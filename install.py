@@ -4,6 +4,7 @@ Each command writes its configs from the Python running it (`sys.executable`) an
 work for whoever runs it and nobody types a path by hand. Nothing existing is overwritten except the broker's own entries, which are replaced in place.
 
     python install.py config         routes.json and project.json, if missing, worked out from this checkout
+                                     (a standalone clone: add --project <the game's main checkout>)
     python install.py claude         the main checkout's .mcp.json (broker server), .claude/settings.json
                                      (the hook that blocks direct Unity MCP) and the worktree-broker skill in
                                      .claude/skills/ (replaced in place: it is the broker's own file)
@@ -20,6 +21,7 @@ folder, so every worktree's chat runs the same broker code.
 import argparse
 import json
 from pathlib import Path
+import re
 import shutil
 import sys
 
@@ -57,22 +59,49 @@ def _quote(path):
     return f"\"{Path(path).as_posix()}\""
 
 
-def config():
-    import broker_state
+def _route_for(project):
+    """The main route for a game's checkout given by path (a standalone broker can't work it out from where it sits)."""
+    import subprocess
 
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(project), *args], text=True, timeout=10,
+                                       stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL).strip()
+    try:
+        main = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir")).resolve().parent
+        branch = git("-C", str(main), "symbolic-ref", "-q", "--short", "HEAD")
+    except (OSError, subprocess.SubprocessError):
+        sys.exit(f"{project} is not a git checkout on a branch; nothing was written.")
+    if not (main / "Assets").is_dir():
+        sys.exit(f"{main} has no Assets folder, so it isn't a Unity project's checkout; nothing was written.")
+    return {"name": "main", "kind": "editor", "worktree": main.as_posix(), "development_branch": branch}
+
+
+def config(project=None):
     routes = HERE / "routes.json"
     if routes.exists():
         print(f"Kept {routes}")
+        main = None
     else:
-        main = {key: value for key, value in broker_state.default_routes()[0].items() if key != "default"}
+        if project:
+            main = _route_for(Path(project).resolve())
+        else:
+            import broker_state
+
+            main = {key: value for key, value in broker_state.default_routes()[0].items() if key != "default"}
         _write(routes, [main])
         print(f"  main checkout {main['worktree']}, development branch {main['development_branch']}")
-    project = HERE / "project.json"
-    if project.exists():
-        print(f"Kept {project}")
+    project_file = HERE / "project.json"
+    if project_file.exists():
+        print(f"Kept {project_file}")
     else:
-        _write(project, {"name": broker_state.REPOSITORY.name, "mcp_server": "unity_broker",
-                         "unity_mcp": {"server": "mcpforunityserver==10.3.0", "direct_server": "unityMCP"}})
+        if main is None:
+            import broker_state
+
+            name = broker_state.REPOSITORY.name
+        else:
+            name = Path(main["worktree"]).name
+        _write(project_file, {"name": name, "mcp_server": "unity_broker",
+                              "unity_mcp": {"server": "mcpforunityserver==10.3.0", "direct_server": "unityMCP"}})
         print("  add verify checks, a player and editor hooks later; see project.example.json")
 
 
@@ -139,10 +168,35 @@ def claude_hooks(write):
         shutil.copyfile(path, path.with_name("settings.json.bak"))
     existing = settings.setdefault("hooks", {})
     for event, entries in hooks.items():
-        kept = [entry for entry in existing.get(event, [])
-                if not any("session_hook.py" in item.get("command", "") for item in entry.get("hooks", []))]
+        kept = []
+        for entry in existing.get(event, []):
+            if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+                kept.append(entry)
+                continue
+            items = [item for item in entry["hooks"] if not _is_replaced_hook(item)]
+            if items:  # the user's own hooks in the same entry stay
+                kept.append(dict(entry, hooks=items))
+            elif not entry["hooks"]:
+                kept.append(entry)
         existing[event] = kept + entries
     _write(path, settings)
+
+
+SESSION_HOOK_PATH = re.compile(r"\"([^\"]*session_hook\.py)\"|'([^']*session_hook\.py)'|(\S*session_hook\.py)")
+
+
+def _is_replaced_hook(item):
+    """A hook item this install replaces: one that runs this folder's session_hook.py, or a session_hook.py that no
+    longer exists (a moved or deleted broker copy). Another broker copy that still exists, and every other hook, stay."""
+    command = item.get("command", "") if isinstance(item, dict) else ""
+    for match in SESSION_HOOK_PATH.finditer(command if isinstance(command, str) else ""):
+        script = Path(next(group for group in match.groups() if group))
+        try:
+            if not script.is_absolute() or not script.is_file() or script.resolve() == (HERE / "session_hook.py").resolve():
+                return True
+        except OSError:
+            return True
+    return False
 
 
 def codex():
@@ -171,10 +225,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("command", choices=("config", "claude", "claude-hooks", "codex", "all"))
     parser.add_argument("--write", action="store_true", help="claude-hooks: merge into ~/.claude/settings.json")
+    parser.add_argument("--project", help="config: the game's main checkout (needed when this broker is its own clone)")
     args = parser.parse_args()
     _remember_python()
     if args.command in ("config", "all"):
-        config()
+        config(args.project)
     if args.command in ("claude", "all"):
         claude()
     if args.command in ("codex", "all"):

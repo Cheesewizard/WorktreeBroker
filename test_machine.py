@@ -1,5 +1,6 @@
 """The Machine page's numbers and wording (performance.py) and the refresh failure line (dashboard.py), from made-up
-samples; one smoke test reads the real process table and page file. Run: python -m pytest tools/WorktreeBroker"""
+samples; one smoke test reads the real process table and page file. Run from the repository folder:
+python -m pytest -q -p no:cacheprovider test_machine.py"""
 import json
 import subprocess
 import sys
@@ -117,7 +118,7 @@ def sample_like_2026_11_16():
                                                   int(4 * GIB), 1907 * GIB, "C:"),
         "helpers": [{"name": "powershell.exe", "count": 18, "commit": int(1.2 * GIB), "ws": 0, "orphans": 3}],
         "top": [("Unity.exe", {"commit": int(16.7 * GIB), "ws": int(5.1 * GIB), "count": 3}),
-                ("Landgrab.exe", {"commit": int(2.9 * GIB), "ws": int(0.5 * GIB), "count": 1})],
+                ("Game.exe", {"commit": int(2.9 * GIB), "ws": int(0.5 * GIB), "count": 1})],
         "top_cpu": [("Unity.exe", 21.0)],
     }
 
@@ -185,32 +186,34 @@ def test_real_process_table_has_commit_and_page_files_read_cheaply():
 # ---------------------------------------------------------------- models on the GPU and spill
 
 MIB = 2 ** 20
-RX = {"name": "AMD Radeon(TM) RX 7700S", "dedicated_max": 8 * GIB, "shared_max": 16 * GIB, "luid": (0, 1)}
-IGPU = {"name": "AMD Radeon(TM) 780M", "dedicated_max": 418 * MIB, "shared_max": 16 * GIB, "luid": (0, 2)}
+RX = {"name": "Example(TM) Discrete X1", "dedicated_max": 8 * GIB, "shared_max": 16 * GIB, "luid": (0, 1),
+      "integrated": False}
+IGPU = {"name": "Example(TM) Integrated I1", "dedicated_max": 418 * MIB, "shared_max": 16 * GIB, "luid": (0, 2),
+        "integrated": True}
 
 
 def test_model_label_reads_model_flags_config_files_and_scripts(tmp_path):
-    assert performance.model_label(["llama-server.exe", "-m", "C:/x/RoyalCourt/model.gguf", "--port", "1"]) == \
-        "RoyalCourt/model.gguf"
-    assert performance.model_label(["serve", "--model=D:/m/qwen3-8b-q4.gguf"]) == "qwen3-8b-q4.gguf"
+    assert performance.model_label(["llama-server.exe", "-m", "C:/x/ChatModel/model.gguf", "--port", "1"]) == \
+        "ChatModel/model.gguf"
+    assert performance.model_label(["serve", "--model=C:/models/chat-8b-q4.gguf"]) == "chat-8b-q4.gguf"
     config = tmp_path / "config.json"
-    config.write_text(json.dumps({"models": [{"id": "voxcpm2", "path": r"D:\models\voxcpm2-q8_0.gguf"}]}),
+    config.write_text(json.dumps({"models": [{"id": "speech", "path": r"C:\models\speech-q8_0.gguf"}]}),
                       encoding="utf-8")
-    assert performance.model_label(["audiocpp_server.exe", "--config", str(config)]) == "voxcpm2-q8_0.gguf"
-    assert performance.model_label(["python.exe", "tools/CastVoices/cast_server.py", "--port", "5"]) == "cast_server.py"
+    assert performance.model_label(["audio_server.exe", "--config", str(config)]) == "speech-q8_0.gguf"
+    assert performance.model_label(["python.exe", "tools/voice/voice_server.py", "--port", "5"]) == "voice_server.py"
     assert performance.model_label(["Unity.exe", "-projectpath", "C:/p"]) == ""
     assert performance.model_label(["x.exe", "--config", str(tmp_path / "missing.json")]) == ""
 
 
 def test_gpu_users_keeps_small_shared_allocations_on_the_correct_adapter():
-    table = {10: proc("audiocpp_server.exe", 1, 1), 11: proc("llama-server.exe", 1, 1), 12: proc("tiny.exe", 0.1, 0.1)}
+    table = {10: proc("audio_server.exe", 1, 1), 11: proc("llama-server.exe", 1, 1), 12: proc("tiny.exe", 0.1, 0.1)}
     usage = {(10, (0, 1)): {"Dedicated Usage": 1077 * MIB, "Shared Usage": 2997 * MIB},
              (11, (0, 1)): {"Dedicated Usage": 1580 * MIB, "Shared Usage": 380 * MIB},
              (11, (0, 2)): {"Dedicated Usage": 0, "Shared Usage": 900 * MIB},
              (12, (0, 1)): {"Dedicated Usage": 20 * MIB, "Shared Usage": 30 * MIB}}
     usage[(13, (0, 1))] = {"Dedicated Usage": 0, "Shared Usage": 1}
     usage[(14, (0, 1))] = {"Dedicated Usage": 0, "Shared Usage": 0}
-    users = performance.gpu_users(usage, table, label=lambda pid, created: {10: "voxcpm2", 11: "model.gguf"}.get(pid, ""))
+    users = performance.gpu_users(usage, table, label=lambda pid, created: {10: "speech", 11: "model.gguf"}.get(pid, ""))
     assert [user["pid"] for user in users[(0, 1)]] == [10, 11, 12, 13]
     assert [user["pid"] for user in users[(0, 2)]] == [11]
     assert users[(0, 1)][-1]["shared"] == 1
@@ -251,8 +254,8 @@ def test_identical_physical_gpus_remain_separate_even_when_idle(monkeypatch):
 
 
 def test_copies_of_one_gpu_without_counters_are_folded(monkeypatch):
-    # DXGI lists the 780M iGPU under four LUIDs; only one has memory counters.
-    igpu = dict(RX, name="AMD Radeon(TM) 780M", hardware=(4098, 5567, 1), luid=(0, 1))
+    # DXGI can list an integrated GPU under several LUIDs; only one has memory counters.
+    igpu = dict(IGPU, hardware=(4098, 5567, 1), luid=(0, 1))
     copies = [dict(igpu, luid=(0, 2)), dict(igpu, luid=(0, 3))]
     monkeypatch.setattr(performance, "adapters", lambda: [*copies, igpu])
     matched = performance.matched_adapters({(0, 1): {"Dedicated Usage": GIB, "Shared Usage": 0}})
@@ -304,13 +307,15 @@ def test_dashboard_renders_all_adapters_and_restores_cards_without_changing_focu
         sample.update(targets=[], logical_cpus=8, gpus=[
             dict(RX, users=[], usage={"Dedicated Usage": 7 * GIB, "Shared Usage": GIB}),
             dict(IGPU, users=[], usage={"Dedicated Usage": 0, "Shared Usage": 400 * MIB}),
-            dict(RX, name="Another card", luid=(0, 3), users=[], usage=None),
+            dict(RX, name="Another card", luid=(0, 3), users=[], usage=None, integrated=None),
         ])
         dashboard.render_performance(sample)
         assert len(dashboard.gpu_users) == 3
         # Overview shows the discrete GPU's video memory only; Machine has a card per GPU and the caveat once.
-        assert "video memory  7.0 of" in dashboard.overview_meters["gpu"][1].cget("text")
+        assert dashboard.overview_meters["gpu"][1].cget("text").startswith("Example Discrete X1 video memory  7.0 of")
+        assert dashboard.machine_cards["gpu0"][0].title.cget("text") == "Example Discrete X1"
         assert "(integrated)" in dashboard.machine_cards["gpu1"][0].title.cget("text")
+        assert "(type unknown)" in dashboard.machine_cards["gpu2"][0].title.cget("text")
         assert dashboard.machine_cards["gpu2"][0].outer.grid_info()["row"] == 1
         assert "unverified" in dashboard.gpu_note.cget("text")
         assert "Room for" in dashboard.room_line.cget("text") or "No room" in dashboard.room_line.cget("text")
@@ -321,5 +326,184 @@ def test_dashboard_renders_all_adapters_and_restores_cards_without_changing_focu
         dashboard.render_performance(sample)
         assert dashboard.machine_cards["gpu0"][0].outer.grid_info()["column"] == 2
         assert root.state() == "withdrawn"
+    finally:
+        root.destroy()
+
+
+# ---------------------------------------------------------------- GPU type, names and counters
+
+def test_gpu_type_comes_from_windows_not_memory_size():
+    import gpu_adapters
+
+    big_igpu = {"name": "iGPU", "hardware": (1, 1, 1), "luid": (0, 1), "dedicated_max": 4 * GIB}
+    copy = dict(big_igpu, luid=(0, 2))
+    small_card = {"name": "card", "hardware": (2, 2, 2), "luid": (0, 3), "dedicated_max": 512 * MIB}
+    unknown = {"name": "other", "hardware": (3, 3, 3), "luid": (0, 4), "dedicated_max": 16 * GIB}
+    marked = gpu_adapters.with_integrated([big_igpu, copy, small_card, unknown], {(0, 1): True, (0, 3): False})
+    assert [adapter["integrated"] for adapter in marked] == [True, True, False, None]  # the copy borrows its sibling's
+    assert performance.describe_gpu(dict(marked[0], users=[]))["integrated"] is True
+    assert performance.describe_gpu(dict(marked[3], users=[]))["integrated"] is None
+
+
+@pytest.mark.parametrize("name, short", [
+    ("AMD Radeon(TM) RX 7900 XT", "Radeon RX 7900 XT"),
+    ("NVIDIA GeForce RTX 4070", "GeForce RTX 4070"),
+    ("Intel(R) Arc(TM) A770 Graphics", "Arc A770 Graphics"),
+    ("Microsoft Basic Render Driver", "Basic Render Driver"),
+    ("NVIDIA", "NVIDIA"),
+])
+def test_gpu_names_drop_trademarks_and_vendor(name, short):
+    import dashboard
+
+    assert dashboard.short_gpu_name(name) == short
+
+
+def test_gpu_counter_arrays_are_split_per_adapter_and_process():
+    luid = "luid_0x00000000_0x0001AE6F_phys_0"
+    values = {
+        ("GPU Adapter Memory", "Dedicated Usage"): {luid: 5 * GIB, "no luid here": 1},
+        ("GPU Adapter Memory", "Shared Usage"): {luid: GIB},
+        ("GPU Process Memory", "Dedicated Usage"): {f"pid_10_{luid}": 2 * GIB, "_Total": 9},
+        ("GPU Process Memory", "Shared Usage"): {f"pid_10_{luid}": MIB, f"pid_11_{luid}": 3 * MIB},
+    }
+    adapters, by_pid, by_pid_adapter = performance.gpu_usage_from_instances(values)
+    assert adapters == {(0, 0x1AE6F): {"Dedicated Usage": 5 * GIB, "Shared Usage": GIB}}
+    assert by_pid[10] == {"Dedicated Usage": 2 * GIB, "Shared Usage": MIB}
+    assert by_pid_adapter[11, (0, 0x1AE6F)] == {"Shared Usage": 3 * MIB}  # missing field stays missing
+
+
+# ---------------------------------------------------------------- CPU and sampling failures
+
+def test_samples_closer_than_half_a_second_reuse_the_last_cpu_figures(monkeypatch):
+    clock = iter([100.0, 105.0, 105.2, 110.0])
+    monkeypatch.setattr(performance.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(performance, "_previous", {"at": None, "cpu": {}, "result": {}, "machine": None})
+    monkeypatch.setattr(performance, "LOGICAL_CPUS", 1)
+    table = lambda cpu: {10: dict(proc("busy.exe", 0.1, 0.1), cpu=cpu)}
+    assert performance._cpu_percents(table(0.0)) == ({}, True)  # first sample: measuring
+    result, fresh = performance._cpu_percents(table(2.5))
+    assert fresh and result[10] == pytest.approx(50.0)
+    assert performance._cpu_percents(table(2.6)) == (result, False)  # 0.2 s later: the last figures
+    result, fresh = performance._cpu_percents(table(5.0))  # measured from the 105.0 baseline, not 105.2
+    assert fresh and result[10] == pytest.approx(50.0)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="reads the Windows process table")
+def test_a_failing_gpu_section_leaves_memory_and_processes_live(monkeypatch):
+    def broken():
+        raise RuntimeError("GPU counters broke")
+
+    monkeypatch.setattr(performance, "gpu_memory", broken)
+    result = performance.sample([])
+    assert result["errors"] == {"GPU memory": "GPU counters broke"}
+    assert result["total_ram"] > 0 and result["system"] and result["page_file"].get("drive")
+    assert performance.describe(result)["commit"].startswith("Reserved memory  ")
+
+
+def test_process_table_falls_back_to_psutil(monkeypatch):
+    def broken():
+        raise OSError("NtQuerySystemInformation failed: 0xc0000001")
+
+    monkeypatch.setattr(procs, "native_processes", broken)
+    monkeypatch.setattr(procs, "psutil_processes", lambda: {1: proc("x.exe", 1, 1)})
+    assert procs.processes() == {1: proc("x.exe", 1, 1)}
+    assert "0xc0000001" in procs.fallback_reason
+    monkeypatch.setattr(procs, "NATIVE", False)
+    procs.processes()
+    assert procs.fallback_reason == "Python is not 64-bit"
+
+
+def test_psutil_process_table_has_the_native_fields(monkeypatch):
+    from types import SimpleNamespace
+
+    memory = SimpleNamespace(rss=5, vms=7, wset=5, private=7)
+    fake = [SimpleNamespace(pid=4, info={"name": "a.exe", "ppid": 1, "create_time": 9.0, "memory_info": memory,
+                                         "cpu_times": SimpleNamespace(user=1.0, system=0.5)}),
+            SimpleNamespace(pid=8, info={"name": "locked.exe", "ppid": None, "create_time": None,
+                                         "memory_info": None, "cpu_times": None})]
+    monkeypatch.setattr(procs.psutil, "process_iter", lambda attrs: iter(fake))
+    table = procs.psutil_processes()
+    assert table[4] == {"name": "a.exe", "ppid": 1, "ws": 5, "commit": 7, "cpu": 1.5, "created": 9.0}
+    assert table[8] == {"name": "locked.exe", "ppid": 0, "ws": 0, "commit": 0, "cpu": 0.0, "created": 0.0}
+
+
+def test_window_identity_allows_start_time_rounding(monkeypatch):
+    import windows
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(windows.psutil, "Process", lambda pid: SimpleNamespace(create_time=lambda: 1000.4))
+    assert windows.same_process(5, 1000.0) and not windows.same_process(5, 1002.0)
+
+
+# ---------------------------------------------------------------- the dashboard's machine errors and Activity
+
+def test_sample_errors_show_on_overview_and_machine_then_clear():
+    import tkinter as tk
+    from tkinter import ttk
+    from types import SimpleNamespace
+    from dashboard import Dashboard
+    import dashboard_ui as ui
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        dashboard = Dashboard.__new__(Dashboard)
+        dashboard.fonts = ui.apply(root)
+        dashboard.performance_sort, dashboard.performance_reverse = "commit", True
+        dashboard.rail = SimpleNamespace(badge=lambda *args: None)
+        for name in ("chip_memory", "chip_cpu", "chip_editor", "chip_chats"):
+            setattr(dashboard, name, ui.Pill(root, ""))
+        dashboard.build_overview(ttk.Frame(root))
+        dashboard.build_machine(ttk.Frame(root))
+        sample = sample_like_2026_11_16()
+        sample.update(targets=[], logical_cpus=8, gpus=[], errors={"GPU memory": "counters broke"})
+        dashboard.render_performance(sample)
+        assert "GPU memory unavailable: counters broke" in dashboard.sample_error.cget("text")
+        assert dashboard.sample_error.winfo_manager() == "pack" and dashboard.machine_errors.winfo_manager() == "pack"
+        sample["errors"] = {}
+        dashboard.render_performance(sample)
+        assert not dashboard.sample_error.winfo_manager() and not dashboard.machine_errors.winfo_manager()
+    finally:
+        root.destroy()
+
+
+def test_activity_log_is_parsed_only_when_it_changes_and_drawn_only_when_shown(tmp_path, monkeypatch):
+    import tkinter as tk
+    from tkinter import ttk
+    import dashboard as dashboard_module
+    from dashboard import Dashboard
+    import dashboard_ui as ui
+
+    log, guard = tmp_path / "activity.jsonl", tmp_path / "guard.jsonl"
+    log.write_text(json.dumps({"time": time.time(), "tool": "run_tests", "ok": False, "seconds": 2,
+                               "error": "boom"}) + "\n", encoding="utf-8")
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        dashboard = Dashboard.__new__(Dashboard)
+        dashboard.root, dashboard.fonts = root, ui.apply(root)
+        dashboard.activity_filter = tk.StringVar(value="All calls")
+        dashboard.activity_signature, dashboard.activity_shown = None, None
+        dashboard.activity_events, dashboard.activity_calls, dashboard.activity_problems = [], [], []
+        badges = []
+        dashboard.rail = type("Rail", (), {"badge": lambda self, *args: badges.append(args)})()
+        dashboard.build_activity(ttk.Frame(root))
+        monkeypatch.setattr(Dashboard, "activity_files", staticmethod(lambda: (log, guard)))
+        reads = []
+        original = dashboard_module.tail_jsonl
+        monkeypatch.setattr(dashboard_module, "tail_jsonl", lambda *args: reads.append(args) or original(*args))
+        dashboard.page = "overview"
+        dashboard.fill_activity()
+        dashboard.fill_activity()
+        assert len(reads) == 2  # both files once, then nothing: unchanged size and mtime
+        assert badges[-1] == ("activity", "1", "error")
+        assert dashboard.activity_tree.get_children() == ()  # not drawn while another page shows
+        dashboard.page = "activity"
+        dashboard.fill_activity()
+        assert len(dashboard.activity_tree.get_children()) == 1 and len(reads) == 2
+        with open(log, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"time": time.time(), "tool": "broker_status", "ok": True, "seconds": 0.1}) + "\n")
+        dashboard.fill_activity()
+        assert len(dashboard.activity_tree.get_children()) == 2 and len(reads) == 4
     finally:
         root.destroy()

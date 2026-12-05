@@ -49,16 +49,25 @@ last commit, and a whole-file commit would take that chat's unfinished work. Res
 2. Write only your hunks to a patch file in your scratch folder (keep the `diff --git`/`---`/`+++` header, delete the
    other hunks whole).
 3. Commit with `--patch <file>` (`commit_paths`: `patch`, `paths: []`), plus any other whole files of yours in `paths`.
-   The result's `left_uncommitted` lists files where the other chat's lines stay on disk for it.
+   The result's `left_uncommitted` lists files where the other chat's lines stay on disk for it. Zero-context
+   (`-U0`) patches apply. A patch commit doesn't clear the other chat's claim: its lines stay protected afterwards.
 4. Only use `--include-others` when taking their lines is deliberate: the other chat asked you to, or it is gone and the
    user agreed. Say so in the commit message.
 
 If you find your own earlier work already inside another chat's commit (it committed a shared file whole), nothing is
 lost: tell the user which commit holds it, and commit only what is left.
 
-The guard sees Edit/Write edits and files your shell commands changed (it may name "a shell command"). It doesn't see
-edits made by background commands that finished after their call returned, or by other programs, so check a shared
-file's diff for lines you didn't write before committing it whole.
+`ambiguous_edits` in a successful result means another chat's shell command changed that file while one of yours did
+too, so the guard couldn't tell whose change it is and let it through: check the file's diff and tell the user if lines
+that aren't yours went in.
+
+The guard sees Claude Code chats' Edit/Write edits and the files their shell commands changed (it may name "a shell
+command"), but not `.meta` files or Unity's `Library/`, `ProjectSettings/` and similar churn. It doesn't see Codex chats'
+edits, edits made by background commands that finished after their call returned, or other programs' writes, so check a
+shared file's diff for lines you didn't write before committing it whole.
+
+Paths are matched to git's spelling (`case_resolved`), and a path staged as deleted in the shared index (`git rm
+--cached`) is committed as a deletion with the files kept (`staged_deletions`).
 
 ## Submodules
 

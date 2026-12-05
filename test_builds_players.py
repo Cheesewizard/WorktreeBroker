@@ -74,13 +74,69 @@ def test_prune_keeps_newest_pinned_and_busy(queue, monkeypatch):
     assert left == sorted([*ids[-2:], "20261101-000000-aaaaaa", "20261101-000000-bbbbbb", "notes.txt"])
 
 
-def test_prune_counts_legacy_previews_in_the_preview_bucket(queue, monkeypatch):
+def test_prune_leaves_folders_the_broker_did_not_make(queue, monkeypatch):
     monkeypatch.setattr(builds.broker_state, "PROJECT", {"builds": {"keep": 1}})
     monkeypatch.setattr(builds, "_busy_folders", lambda: set())
-    legacy = _fake_build(builds._legacy_previews(), "0123456789abcdef0123456789abcdef")
-    newest = _fake_build(builds.previews_folder(), "20991231-235959-ffffff")
-    assert builds.prune()["previews"] == [legacy.name]
-    assert newest.is_dir() and not legacy.exists()
+    old = _fake_build(builds.previews_folder(), "20200101-000000-aaaaaa")
+    labelled = _fake_build(builds.players_folder(), "20200101-000000-bbbbbb-voice-timing")
+    newest = _fake_build(builds.players_folder(), "20991231-235959-ffffff")
+    by_hand = [_fake_build(builds.players_folder(), name) for name in ("my-experiment", "0123456789abcdef")]
+    by_hand.append(_fake_build(builds.previews_folder(), "release-candidate"))
+    report = builds.prune()
+    assert report == {"previews": [], "players": [labelled.name]}
+    assert old.is_dir() and newest.is_dir() and not labelled.exists()
+    assert all(folder.is_dir() for folder in by_hand)
+
+
+def test_an_absolute_output_inside_a_managed_bucket_is_refused(queue):
+    for bucket in (builds.players_folder(), builds.previews_folder()):
+        with pytest.raises(ValueError, match="file name alone"):
+            builds.request(str(bucket / "20261101-000000-aaaaaa" / "Game.exe"))
+    assert builds.request(str(builds.root() / "Experiments" / "Game.exe"))  # elsewhere under Builds is fine
+
+
+def test_preview_prunes_after_releasing_the_queue_lock(queue, monkeypatch):
+    from contextlib import contextmanager
+
+    monkeypatch.setattr(builds.broker_state, "PROJECT", {"preview": {"executable": "Preview.exe"}})
+    held = {"lock": False, "pruned_while_held": None}
+
+    @contextmanager
+    def fake_lock(path):
+        held["lock"] = True
+        try:
+            yield
+        finally:
+            held["lock"] = False
+
+    def fake_prune(keep=None):
+        held["pruned_while_held"] = held["lock"]
+        return {}
+
+    monkeypatch.setattr(builds, "locked_file", fake_lock)
+    monkeypatch.setattr(builds, "prune", fake_prune)
+    assert builds.preview("Chat A")["state"] == "queued"
+    assert held["pruned_while_held"] is False
+
+
+def test_status_and_list_survive_files_moving_under_them(queue, monkeypatch):
+    first = builds.request(r"C:\Out\A\Game.exe")
+    time.sleep(0.02)
+    second = builds.request(r"C:\Out\B\Game.exe")
+    vanished = queue / f"{first}.request.json"
+    real_stat = Path.stat
+
+    def racing_stat(self, *args, **kwargs):
+        # The editor claimed the first request between our directory listing and its stat().
+        if self == vanished:
+            raise FileNotFoundError(str(self))
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", racing_stat)
+    assert builds.state(second)["state"] == "queued"
+    assert [row["build_id"] for row in builds.recent()] == [second]
+    monkeypatch.setattr(builds.broker_state, "PROJECT", {"preview": {"executable": "Preview.exe"}})
+    assert builds.preview("Chat A")["state"] == "queued"
 
 
 def test_library_output_is_refused(queue):
@@ -240,10 +296,11 @@ def running_player(tmp_path, monkeypatch):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setattr(players, "RUNS", tmp_path / "players")
     monkeypatch.setattr(players, "_alive", lambda info: True)
+    monkeypatch.setattr(turn_end, "TURNS", tmp_path / "turns")
     run = players.RUNS / "20260101-000000-abc123"
     run.mkdir(parents=True)
     info = {"run_id": run.name, "pid": 1, "process_started_at": 0, "pipeline": True, "port": server.server_port,
-            "token": "secret", "log": str(run / "player.log"), "started": 1}
+            "token": "secret", "log": str(run / "player.log"), "started": 1, "owner": players._owner()}
     (run / "run.json").write_text(json.dumps(info), encoding="utf-8")
     yield info
     server.shutdown()
@@ -263,6 +320,70 @@ def test_a_player_without_pipeline_says_how_to_fix_it(running_player):
     path.write_text(json.dumps({**running_player, "pipeline": False, "note": "make a development build"}), encoding="utf-8")
     with pytest.raises(RuntimeError, match="development build"):
         players.command("runtime status")
+
+
+def test_without_run_id_only_this_chats_player_is_used(running_player):
+    other = players.RUNS / "20260102-000000-def456"
+    other.mkdir()
+    # Newer, but another chat's broker started it.
+    (other / "run.json").write_text(json.dumps({**running_player, "run_id": other.name, "started": 2,
+                                                "owner": {"pid": 1, "started": 0}}), encoding="utf-8")
+    assert players.command("runtime status")["run_id"] == running_player["run_id"]
+    mine = players.RUNS / running_player["run_id"] / "run.json"
+    mine.write_text(json.dumps({**running_player, "owner": {"pid": 1, "started": 0}}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Pass run_id") as error:
+        players.stop()
+    assert other.name in str(error.value) and running_player["run_id"] in str(error.value)
+
+
+def test_the_descriptor_wait_starts_after_the_launch_lock(tmp_path, monkeypatch):
+    import msvcrt
+    from hashlib import sha256
+
+    monkeypatch.setattr(players, "RUNS", tmp_path / "players")
+    monkeypatch.setattr(players, "START_SECONDS", 1.0)
+    monkeypatch.setattr(players, "_memory_check", lambda: None)
+    monkeypatch.setattr(players, "_start_watchdog", lambda run_id: None)
+    monkeypatch.setattr(players, "_launch", lambda command, cwd, env: FakeProcess(players.os.getpid()))
+    budgets = []
+
+    def fake_wait(path, process, deadline):
+        budgets.append(deadline - time.monotonic())
+        return None
+
+    monkeypatch.setattr(players, "_wait_for_descriptor", fake_wait)
+    exe = tmp_path / "Game.exe"
+    exe.write_bytes(b"")
+    players.RUNS.mkdir(parents=True)
+    lock_path = players.RUNS / f"launch-{sha256(str(exe.resolve().parent).casefold().encode()).hexdigest()[:16]}.lock"
+    other = lock_path.open("a+b")
+    msvcrt.locking(other.fileno(), msvcrt.LK_NBLCK, 1)  # another player from this folder is still starting
+
+    def let_go():
+        time.sleep(0.6)
+        other.seek(0)
+        msvcrt.locking(other.fileno(), msvcrt.LK_UNLCK, 1)
+        other.close()
+
+    threading.Thread(target=let_go).start()
+    assert players.start(str(exe))["pipeline"] is False
+    assert budgets and budgets[0] > 0.9  # the full budget, not what the lock wait left over
+
+
+def test_a_second_watchdog_for_the_same_run_exits(running_player, monkeypatch):
+    import msvcrt
+
+    checks = []
+    monkeypatch.setattr(players, "watch_once", lambda run_id, now=None: checks.append(run_id) or "gone")
+    run = players.RUNS / running_player["run_id"]
+    with (run / "watchdog.lock").open("a+b") as first:
+        msvcrt.locking(first.fileno(), msvcrt.LK_NBLCK, 1)
+        players.watch(running_player["run_id"])
+        assert checks == [] and not (run / "watchdog.json").exists()
+        first.seek(0)
+        msvcrt.locking(first.fileno(), msvcrt.LK_UNLCK, 1)
+    players.watch(running_player["run_id"])
+    assert checks == [running_player["run_id"]]
 
 
 # --- Automatic stop (watchdog) ---------------------------------------------------------------------------------------
@@ -373,6 +494,37 @@ def test_finish_releases_the_lease_and_marks_the_turn(tmp_path, monkeypatch):
     assert lease._read() is None
     assert turn_end.turn_ended_at(4242) == 123.0
     assert turn_end.finish([70, 11, 51], stop_play_mode=False) == []
+
+
+def test_turn_end_stops_play_mode_only_for_a_live_lease(tmp_path, monkeypatch):
+    import presence
+
+    monkeypatch.setattr(turn_end, "TURNS", tmp_path / "turns")
+    monkeypatch.setattr(lease, "FILE", tmp_path / "lease.json")
+    monkeypatch.setattr(lease, "GUARD", tmp_path / "lease.lock")
+    monkeypatch.setattr(lease, "_pid_alive", lambda _: True)
+    monkeypatch.setattr(lease, "_holder_busy", lambda _: False)
+    monkeypatch.setattr(presence, "live", lambda: [{"pid": 4242, "ancestors": [10, 50]}])
+    names = {10: "claude.exe", 50: "claude.exe"}
+    real = turn_end.brokers_for
+    monkeypatch.setattr(turn_end, "brokers_for", lambda hook, servers: real(hook, servers, names))
+    stops = []
+    monkeypatch.setattr(turn_end, "_stop_play_mode_if_playing", lambda: stops.append(1))
+
+    # Lapsed as idle: the record is cleared, but Play mode may be another chat's now.
+    lease.acquire("chat A", tmp_path, "test", 20, pid=4242, now=time.time() - lease.IDLE_SECONDS - 5)
+    assert turn_end.finish([70, 10, 50], stop_play_mode=True) == [{"broker": 4242, "lease_released": True}]
+    assert lease._read() is None and stops == []
+
+    # Expired: the same.
+    lease.acquire("chat A", tmp_path, "test", 1, pid=4242, now=time.time() - 120)
+    turn_end.finish([70, 10, 50], stop_play_mode=True)
+    assert lease._read() is None and stops == []
+
+    # Still live: Play mode is this chat's, so it stops.
+    lease.acquire("chat A", tmp_path, "test", 5, pid=4242)
+    turn_end.finish([70, 10, 50], stop_play_mode=True)
+    assert lease._read() is None and stops == [1]
 
 
 def test_an_adopted_player_counts_its_log_as_use(tmp_path):

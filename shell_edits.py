@@ -3,9 +3,20 @@
 Shell edits: Edit/Write tool calls name their file, but a Bash/PowerShell command (sed, a Python heredoc, a generator)
 doesn't. So the session hook stamps the time before each shell command (PreToolUse) and, after it (PostToolUse), records
 every changed file (`git status --porcelain`, ~0.3 s, in the async hook so the chat never waits) modified since that
-stamp, as an edit by this chat with `"via": "shell"`. A file another chat wrote with Edit/Write during the same window
-is left to that chat. Limits: background commands finish after their PostToolUse and aren't seen; another process
-writing a file during a long command can be misattributed (the guard's message says the edit came from a shell command).
+stamp, as an edit by this chat with `"via": "shell"` and the command's start (`"since"`).
+
+- Stamps are keyed per tool call (the hook payload's tool_use_id), so a chat's parallel shell calls don't overwrite each
+  other's start time; without an id they fall back to one stamp per session. A PostToolUse whose stamp is missing
+  (its PreToolUse hadn't run yet, or never ran) records nothing rather than use an older command's stamp, and a stamp is
+  used once and then deleted.
+- Unity and tool churn is never attributed: `*.meta`, `Library/`, `Temp/`, `Logs/`, `UserSettings/`, `ProjectSettings/`
+  and `Packages/packages-lock.json` change under every chat's feet when the editor imports or resolves packages.
+- A file another chat wrote with Edit/Write during the same window is left to that chat. When two chats' shell commands
+  ran at the same time and both saw a file change, the edit can't be pinned on either: edit_owners.py treats it as
+  ambiguous and the commit guard only warns about it.
+
+Limits: background commands finish after their PostToolUse and aren't seen; another process writing a file during a long
+command can be misattributed (the guard's message says the edit came from a shell command).
 
 Interrupted turns: Claude Code runs no hook when the user stops a turn with Esc, so the turn's lease and players would
 wait for their time limits. It writes a harness `user` entry "[Request interrupted by user...]" to the transcript
@@ -25,19 +36,76 @@ from broker_state import HERE, write_json
 STAMPS = HERE / ".sessions" / "shell"
 SHELL_TOOLS = {"Bash", "PowerShell"}
 MARGIN_SECONDS = 2  # the async PreToolUse hook can start a moment after the command does
+STAMP_WAIT_SECONDS = 2  # ...and its stamp can land after a fast command's PostToolUse hook started
+STALE_STAMP_SECONDS = 6 * 3600  # stamps of calls that never got a PostToolUse are pruned after this
 INTERRUPT_MARKER = "[Request interrupted by user"
+CHURN_FOLDERS = {"library", "temp", "logs", "usersettings", "projectsettings"}
 
 
-def _stamp_path(session):
-    return STAMPS / f"{''.join(c for c in str(session) if c.isalnum() or c == '-')[:64]}.json"
+def _clean(value):
+    return "".join(c for c in str(value) if c.isalnum() or c in "-_")
 
 
-def before(session, now=None):
-    write_json(_stamp_path(session), {"time": time.time() if now is None else now})
+def _stamp_path(session, tool_use_id=None):
+    key = _clean(session)[:64] + (f"--{_clean(tool_use_id)[:64]}" if tool_use_id else "")
+    return STAMPS / f"{key}.json"
+
+
+def _prune(now):
+    try:
+        for stamp in STAMPS.glob("*.json"):
+            try:
+                if now - stamp.stat().st_mtime > STALE_STAMP_SECONDS:
+                    stamp.unlink()
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+
+def before(session, now=None, tool_use_id=None):
+    now = time.time() if now is None else now
+    write_json(_stamp_path(session, tool_use_id), {"time": now})
+    _prune(now)
+
+
+def _take_stamp(session, tool_use_id, wait):
+    """The start time this command's PreToolUse stamped, consumed (deleted); None if there is none."""
+    path = _stamp_path(session, tool_use_id)
+    deadline = time.time() + wait
+    while True:
+        try:
+            started = float(json.loads(path.read_text(encoding="utf-8"))["time"])
+            break
+        except (OSError, ValueError, KeyError, TypeError):
+            if time.time() >= deadline:
+                return None
+            time.sleep(0.1)
+    try:
+        path.unlink()
+    except OSError:
+        pass
+    return started
+
+
+def is_tool_churn(relative):
+    """Files Unity or package tools rewrite on their own, which no chat's shell command should be blamed for."""
+    parts = relative.replace("\\", "/").casefold().split("/")
+    if parts[-1].endswith(".meta"):
+        return True
+    if "/".join(parts[-2:]) == "packages/packages-lock.json":
+        return True
+    for part in parts[:-1]:
+        if part == "assets":
+            return False  # a project's own Assets/Library/... is content
+        if part in CHURN_FOLDERS:
+            return True
+    return False
 
 
 def changed_since(root, since):
-    """Files in root (git status: modified, added, untracked) whose modification time is at or after `since`."""
+    """Files in root (git status: modified, added, untracked) whose modification time is at or after `since`, minus
+    Unity/tool churn (is_tool_churn)."""
     out = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "-uall", "-z"], capture_output=True, text=True,
                          encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=8,
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
@@ -50,6 +118,8 @@ def changed_since(root, since):
             continue
         status, path = entry[:2], entry[3:]
         skip = "R" in status or "C" in status
+        if is_tool_churn(path):
+            continue
         full = Path(root) / path
         try:
             if full.is_file() and full.stat().st_mtime >= since:
@@ -59,27 +129,34 @@ def changed_since(root, since):
     return files
 
 
-def after(session, source, root, chat, now=None):
+def after(session, source, root, chat, now=None, tool_use_id=None, wait=STAMP_WAIT_SECONDS):
     """Record the files this shell command changed as this chat's edits. Returns them."""
     from compile_status import EDITS, record_edit
+    from edit_owners import same_chat
 
-    try:
-        started = json.loads(_stamp_path(session).read_text(encoding="utf-8"))["time"] - MARGIN_SECONDS
-    except (OSError, ValueError, KeyError):
-        return []
+    stamp = _take_stamp(session, tool_use_id, wait)
+    if stamp is None:
+        return []  # no stamp for this call: don't guess with another command's
+    started = stamp - MARGIN_SECONDS
     files = changed_since(root, started)
-    # A file another chat wrote with Edit/Write inside this window is theirs, not this command's.
+    # A file another chat wrote inside this window is theirs, not this command's: with Edit/Write, or with a shell
+    # command that started and finished while this one ran (a long test run must not claim a short script's edit).
+    # Only commands that merely overlap this one stay unresolved (edit_owners reports those as ambiguous).
     theirs = set()
     try:
         for line in EDITS.read_text(encoding="utf-8").splitlines()[-500:]:
-            row = json.loads(line)
-            if row.get("time", 0) >= started and row.get("chat") and row["chat"] != chat and row.get("via") != "shell":
-                theirs.add(os.path.normcase(str(Path(row["file"]).resolve())))
-    except (OSError, ValueError):
+            try:
+                row = json.loads(line)
+                if (row.get("time", 0) >= started and row.get("chat") and not same_chat(row["chat"], chat)
+                        and (row.get("via") != "shell" or (row.get("since") or 0) >= started)):
+                    theirs.add(os.path.normcase(str(Path(row["file"]).resolve())))
+            except (ValueError, KeyError, TypeError, OSError):
+                continue
+    except OSError:
         pass
     mine = [file for file in files if os.path.normcase(str(file)) not in theirs]
     for file in mine:
-        record_edit(session, source, root, file, chat, via="shell")
+        record_edit(session, source, root, file, chat, via="shell", since=started)
     return mine
 
 

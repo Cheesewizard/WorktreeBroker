@@ -8,8 +8,8 @@ every chat together. With no client process found, nothing is released (the idle
 
 For each of that chat's brokers:
 
-- its editor lease ends now, and if it held the lease and the editor is in Play mode, Play mode stops (best effort), so
-  the next chat gets the editor straight away instead of after the idle limit;
+- its editor lease ends now, and if that lease was still live (not expired or lapsed as idle) and the editor is in Play
+  mode, Play mode stops (best effort), so the next chat gets the editor straight away instead of after the idle limit;
 - a turn-end mark `.runs/turns/<broker pid>.json` is written; each of its players' watchdogs (players.py) sees the mark
   newer than the player's last use and stops the player within a few seconds, unless the player was started with
   `keep: true`. A new turn that uses the player before the watchdog acts keeps it.
@@ -61,12 +61,14 @@ def finish(hook_ancestors, now=None, stop_play_mode=True):
     for server in brokers_for(hook_ancestors, presence.live()):
         pid = server["pid"]
         write_json(TURNS / f"{pid}.json", {"ended_at": now})
-        released = False
+        released = live = False
         try:
-            released = lease.release(pid=pid)
+            released, live = lease.release_at_turn_end(pid)
         except Exception:  # noqa: BLE001 - a busy lock file: the idle limit still ends the lease
             pass
-        if released and stop_play_mode:
+        # Only a lease that was still live means Play mode is this chat's: once it expired or lapsed as idle, another
+        # chat may be using the editor (even in Play mode) without a lease of its own.
+        if live and stop_play_mode:
             _stop_play_mode_if_playing()
         done.append({"broker": pid, "lease_released": released})
     return done

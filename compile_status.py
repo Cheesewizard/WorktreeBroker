@@ -11,6 +11,7 @@ learns at once that the errors are there and probably someone else's.
 """
 
 import json
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -29,19 +30,150 @@ def read_status():
         return None
 
 
-def record_edit(session_id, source, worktree, file_path, chat=None, via=None):
-    """Append one edit (hook side). Never raises. chat: the editing chat's identity (edit_owners.chat_identity)."""
+TRIM_MARK = HERE / ".sessions" / "edits.trimmed"  # the log's size after the last trim
+KEEP_NEWEST = 2000  # rows always kept when trimming
+LOCK_WAIT_SECONDS = 3
+
+
+class _EditLogLock:
+    """One writer of the edit log at a time across processes (hooks run concurrently). If the lock can't be had within
+    LOCK_WAIT_SECONDS, `held` is False: an append goes ahead anyway (losing a row is worse), a trim is skipped."""
+
+    def __enter__(self):
+        self.handle, self.held = None, False
+        try:
+            import msvcrt
+
+            self.handle = open(EDITS.with_suffix(".lock"), "a+b")
+            deadline = time.time() + LOCK_WAIT_SECONDS
+            while True:
+                self.handle.seek(0)
+                try:
+                    msvcrt.locking(self.handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    self.held = True
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        break
+                    time.sleep(0.05)
+        except Exception:  # noqa: BLE001 - no lock (not Windows, file trouble): carry on without one
+            pass
+        return self
+
+    def __exit__(self, *_):
+        try:
+            if self.held:
+                import msvcrt
+
+                self.handle.seek(0)
+                msvcrt.locking(self.handle.fileno(), msvcrt.LK_UNLCK, 1)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            if self.handle:
+                self.handle.close()
+
+
+def _still_needed(rows):
+    """The rows the commit guard may still need: an edit with a chat that no whole-file commit has cleared yet
+    (edit_owners.py). One `git log` per worktree over the time the rows span. A worktree git can't answer for keeps
+    all its rows."""
+    import subprocess
+    from edit_owners import patch_commits
+
+    patches = patch_commits()
+    by_worktree, keep = {}, []
+    for row in rows:
+        if row.get("chat"):
+            by_worktree.setdefault(row.get("worktree"), []).append(row)
+    for worktree, items in by_worktree.items():
+        oldest = min(item.get("time", 0) for item in items)
+        try:
+            out = subprocess.run(["git", "-C", str(worktree), "-c", "core.quotepath=off", "log", f"--since=@{int(oldest) - 1}",
+                                  "--format=%x01%H %ct", "--name-only"], capture_output=True, text=True, encoding="utf-8",
+                                 errors="replace", timeout=5, stdin=subprocess.DEVNULL,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if out.returncode != 0:
+                raise OSError(out.stderr)
+            root = Path(worktree).resolve()
+        except Exception:  # noqa: BLE001 - unknown: keep them
+            keep += items
+            continue
+        cleared = {}  # casefolded relative path -> newest whole-file commit time
+        commit, stamp = None, 0.0
+        for line in out.stdout.splitlines():
+            if line.startswith("\x01"):
+                commit, _, value = line[1:].partition(" ")
+                try:
+                    stamp = float(value)
+                except ValueError:
+                    stamp = 0.0
+            elif line.strip() and commit:
+                key = line.strip().casefold()
+                patch = patches.get(commit)
+                if patch is None or key not in patch["files"]:
+                    cleared[key] = max(cleared.get(key, 0.0), stamp)
+        for item in items:
+            try:
+                key = Path(item["file"]).resolve().relative_to(root).as_posix().casefold()
+            except Exception:  # noqa: BLE001 - outside the worktree or unreadable: keep it
+                keep.append(item)
+                continue
+            if item.get("time", 0) > cleared.get(key, 0.0):
+                keep.append(item)
+    return keep
+
+
+def _trim():
+    """Shrink the log (under the lock): keep the newest KEEP_NEWEST rows and any older row the guard still needs.
+    Atomic replace, so a reader never sees half a file."""
+    lines = EDITS.read_text(encoding="utf-8").splitlines()
+    older, newest = lines[:-KEEP_NEWEST], lines[-KEEP_NEWEST:]
+    rows = []
+    for line in older:
+        try:
+            rows.append((line, json.loads(line)))
+        except ValueError:
+            continue
+    needed = {id(row) for row in _still_needed([row for _, row in rows])}
+    kept = [line for line, row in rows if id(row) in needed] + newest
+    temporary = EDITS.with_suffix(".trim")
+    temporary.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    for _ in range(10):
+        try:
+            os.replace(temporary, EDITS)
+            break
+        except PermissionError:  # a reader has it open for a moment
+            time.sleep(0.05)
+    else:
+        temporary.unlink(missing_ok=True)
+        return
+    TRIM_MARK.write_text(str(EDITS.stat().st_size), encoding="utf-8")
+
+
+def record_edit(session_id, source, worktree, file_path, chat=None, via=None, since=None):
+    """Append one edit (hook side). Never raises. chat: the editing chat's identity (edit_owners.chat_identity).
+    since: for a shell command's edit, when the command started (shell_edits.py), so overlapping commands are seen."""
     try:
         EDITS.parent.mkdir(parents=True, exist_ok=True)
-        if EDITS.exists() and EDITS.stat().st_size > MAX_EDIT_LOG:
-            lines = EDITS.read_text(encoding="utf-8").splitlines()[-2000:]
-            EDITS.write_text("\n".join(lines) + "\n", encoding="utf-8")
         line = json.dumps({"time": round(time.time(), 3), "session": session_id, "source": source,
                            "worktree": str(worktree), "file": str(file_path), "chat": chat,
-                           **({"via": via} if via else {})})
-        with EDITS.open("a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
-    except OSError:
+                           **({"via": via} if via else {}), **({"since": round(since, 3)} if since else {})})
+        with _EditLogLock() as lock:
+            try:
+                size = EDITS.stat().st_size if EDITS.exists() else 0
+                try:
+                    last_trim = int(TRIM_MARK.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    last_trim = 0
+                # Rows the guard still needs are kept, so a trimmed log can stay big: trim again only once it doubles.
+                if lock.held and size > max(MAX_EDIT_LOG, 2 * last_trim):
+                    _trim()
+            except Exception:  # noqa: BLE001 - a failed trim only leaves the log longer
+                pass
+            with EDITS.open("a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+    except Exception:  # noqa: BLE001 - a hook must never fail
         pass
 
 

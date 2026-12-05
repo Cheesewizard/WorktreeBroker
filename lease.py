@@ -178,6 +178,19 @@ def release(pid=None, force=False):
         return False
 
 
+def release_at_turn_end(pid):
+    """Drop this process's lease record at its chat's turn end. Returns (dropped, was_live): was_live is True only if the
+    lease was still live (current(): not expired, not lapsed as idle) and held by pid. A lapsed record is still cleared,
+    but the editor may already belong to another chat, so the caller must not stop Play mode for it."""
+    with locked_file(GUARD):
+        lease = _read()
+        if not lease or lease.get("holder_pid") != pid:
+            return False, False
+        live = current()
+        _write(None)
+        return True, bool(live and live.get("holder_pid") == pid)
+
+
 def blocking_lease(pid=None):
     """The lease another process holds, which this call must wait behind; None if the editor is free for us."""
     pid = os.getpid() if pid is None else pid

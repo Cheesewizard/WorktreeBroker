@@ -67,7 +67,7 @@ def _run_dir(run_id):
 
 def _alive(info):
     try:
-        return psutil.Process(info["pid"]).create_time() == info["process_started_at"]
+        return abs(psutil.Process(info["pid"]).create_time() - info["process_started_at"]) < 1  # same process, allowing rounding
     except (psutil.NoSuchProcess, KeyError):
         return False
 
@@ -112,14 +112,14 @@ def start(executable, preset=None, arguments=(), started_by="", worktree=None, p
     # A stable name per folder across broker processes (hash() is salted per process).
     lock_path = RUNS / f"launch-{sha256(str(exe.parent).casefold().encode()).hexdigest()[:16]}.lock"
     with lock_path.open("a+b") as lock:
-        deadline = time.monotonic() + START_SECONDS
+        lock_deadline = time.monotonic() + START_SECONDS
         while True:
             try:
                 lock.seek(0)
                 msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
                 break
             except OSError:
-                if time.monotonic() > deadline:
+                if time.monotonic() > lock_deadline:
                     raise RuntimeError("Another player from this folder is still starting; try again shortly") from None
                 time.sleep(0.25)
         try:
@@ -133,7 +133,9 @@ def start(executable, preset=None, arguments=(), started_by="", worktree=None, p
                     "idle_minutes": None if idle_minutes is None else float(idle_minutes)}
             broker_state.write_json(directory / "run.json", info)
             _touch(directory)
-            descriptor = _wait_for_descriptor(exe.parent / DESCRIPTOR, process, deadline)
+            # The player's own start-up budget starts now: time spent waiting for the folder lock behind another
+            # player's start must not eat it, or this player is wrongly marked pipeline: false.
+            descriptor = _wait_for_descriptor(exe.parent / DESCRIPTOR, process, time.monotonic() + START_SECONDS)
         finally:
             lock.seek(0)
             msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
@@ -229,17 +231,35 @@ def _public(info):
     return {key: value for key, value in info.items() if key != "token"}
 
 
+def _mine(info):
+    """True if this broker process started the run (its owner record is this process)."""
+    owner = info.get("owner") or {}
+    me = _owner()
+    return owner.get("pid") == me["pid"] and abs((owner.get("started") or 0) - me["started"]) < 1
+
+
 def _load(run_id=None):
-    """The named run, or the newest running one."""
+    """The named run, or the newest running non-preview player this broker process started. Never another chat's: a
+    default that reached across chats let player_stop() end someone else's player."""
     if run_id:
         path = _run_dir(run_id) / "run.json"
         if not path.is_file():
             raise ValueError(f"No player run {run_id}")
         return broker_state.read_json(path)
-    running = [info for info in (broker_state.read_json(path) for path in RUNS.glob("*/run.json")) if not info.get("preview") and _alive(info)]
-    if not running:
-        raise RuntimeError("No regular player is running. Pass run_id explicitly for a preview.")
-    return max(running, key=lambda info: info.get("started", 0))
+    running = []
+    for path in RUNS.glob("*/run.json"):
+        try:
+            info = broker_state.read_json(path)
+        except (OSError, ValueError):
+            continue
+        if _alive(info):
+            running.append(info)
+    mine = [info for info in running if _mine(info) and not info.get("preview")]
+    if not mine:
+        names = ", ".join(sorted(info["run_id"] for info in running)) or "none"
+        raise RuntimeError(f"This chat has no running player of its own (previews need run_id too). Pass run_id. "
+                           f"Running players: {names}.")
+    return max(mine, key=lambda info: info.get("started", 0))
 
 
 def command(command_name, parameters=None, run_id=None, timeout=60):
@@ -401,15 +421,25 @@ def watch_once(run_id, now=None):
 
 
 def watch(run_id):
-    """The watchdog loop: check every WATCH_SECONDS until the player is gone or stopped."""
-    broker_state.write_json(_run_dir(run_id) / "watchdog.json", _owner())
-    while True:
+    """The watchdog loop: check every WATCH_SECONDS until the player is gone or stopped.
+
+    One watchdog per run: it holds a lock on `watchdog.lock` for its whole life (Windows drops it when the process
+    ends), so a second one, e.g. from two brokers adopting the same player at once, sees the lock and exits."""
+    directory = _run_dir(run_id)
+    with (directory / "watchdog.lock").open("a+b") as guard:
         try:
-            if watch_once(run_id):
-                return
-        except Exception:  # noqa: BLE001 - a transient read or stop failure: try again next round
-            pass
-        time.sleep(WATCH_SECONDS)
+            guard.seek(0)
+            msvcrt.locking(guard.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return  # another watchdog already watches this run
+        broker_state.write_json(directory / "watchdog.json", _owner())
+        while True:
+            try:
+                if watch_once(run_id):
+                    return
+            except Exception:  # noqa: BLE001 - a transient read or stop failure: try again next round
+                pass
+            time.sleep(WATCH_SECONDS)
 
 
 def _watchdog_alive(run_id):
@@ -462,7 +492,8 @@ COMMAND_SCHEMA = {"type": "object", "properties": {
     "command": {"type": "string", "description": "Pipeline command, 'group name', e.g. 'runtime status', 'console get', "
                                                  "'runtime simulate_pointer', or one of the project's own commands."},
     "parameters": {"type": "object", "description": "The command's parameters by name, e.g. {\"x\": 100, \"y\": 50}."},
-    "run_id": {"type": "string", "description": "Which player (default: the newest running non-preview player)."},
+    "run_id": {"type": "string", "description": "Which player (default: the newest running non-preview player this chat "
+                                                "started; pass it for previews and other chats' players)."},
     "timeout": {"type": "number", "minimum": 1, "maximum": 120},
 }, "required": ["command"], "additionalProperties": False}
 

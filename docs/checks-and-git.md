@@ -95,7 +95,14 @@ python tools/WorktreeBroker/commit.py -m "Stop tracking local config" --untrack 
 ```
 
 `--untrack <path>` (repeatable, command line only) stops tracking a file but keeps it on disk, like `git rm --cached`,
-inside the same private-index commit, so nothing is staged in the shared index first.
+inside the same private-index commit, so nothing is staged in the shared index first. A named path that is already
+staged as deleted in the shared index (someone ran `git rm --cached`, for example on a submodule whose folder is still on
+disk) is treated the same way: the commit records the deletion, the files stay, and the result lists it under
+`staged_deletions` with a `note`. (Before, the private index re-added it from disk and the shared index's deletion was
+reset away.)
+
+Paths are matched to git's spelling: on Windows a path typed as `assets/foo.cs` commits the tracked `Assets/Foo.cs` and
+the result shows `case_resolved`; a path that matches two tracked folders spelled differently is refused, naming both.
 
 Through the broker: `commit_paths {paths, message, dry_run, patch, include_others}` on every route.
 
@@ -107,16 +114,34 @@ nearest `claude.exe`/`codex.exe`/`node.exe` ancestor and that process's start ti
 that another chat edited after the file's last commit, naming the chat (`edit_owners.py`). Two ways on:
 
 - `--patch <file>` (`commit_paths`: `patch`) commits exactly the hunks in a `git diff` patch, applied to the private
-  index with `git apply --cached`. The working tree keeps the other chat's lines, uncommitted, for it; the result's
-  `left_uncommitted` lists those files. Make the patch with `git diff -- <file>` and delete the hunks that aren't yours.
+  index with `git apply --cached --unidiff-zero` after every hunk header is recounted and its new-side line number
+  recomputed from the hunks kept (deleting hunks leaves later numbers stale, and git places a zero-context addition
+  by that number), so `git diff -U0` patches apply in the right place too. The working tree keeps
+  the other chat's lines, uncommitted, for it; the result's `left_uncommitted` lists those files. Make the patch with
+  `git diff -- <file>` and delete the hunks that aren't yours. A patch commit is recorded in
+  `.sessions/patch-commits.jsonl` (hash, files, committing chat), and it clears only the committing chat's own edits to
+  those files: the other chat's leftover lines stay protected, so a later whole-file commit of that file is still
+  refused until they are committed.
 - `--include-others` (`include_others`) commits the files whole on purpose; the result says `included_others`.
 
-Shell commands count too: the hook stamps the time before each Bash/PowerShell call and afterwards records every
-changed, non-ignored file modified since then as that chat's edit (`"via": "shell"`, `shell_edits.py`; `git status`, ~0.3 s
-in the async hook). Limits: background commands that finish after their call returned, and other programs' writes, aren't
-recorded; a long command can claim a file another program wrote meanwhile; records from before this change carry no
-chat and count as unknown; a commit with no chat above it (the owner's terminal) is never refused. The
-`worktree-broker` skill walks a chat through this.
+Shell commands count too: the hook stamps the time before each Bash/PowerShell call (keyed by the call's
+`tool_use_id`, so parallel calls keep their own stamps) and afterwards records every changed, non-ignored file modified
+since then as that chat's edit (`"via": "shell"`, with the window's start as `"since"`; `shell_edits.py`; `git status`,
+~0.3 s in the async hook). A call whose stamp is missing records nothing rather than reuse an older one. Unity and tool
+churn is never attributed: `*.meta`, `Library/`, `Temp/`, `Logs/`, `UserSettings/`, `ProjectSettings/` and
+`Packages/packages-lock.json`. When another chat's shell command changed a file while one of yours was running and also
+changed it, nobody can tell whose change it is: the commit goes ahead and the result lists it under `ambiguous_edits`
+as a warning.
+
+Limits: only Claude Code chats are recorded. Codex chats get lifecycle hooks only (`install_session_hooks.py` installs
+SessionStart, UserPromptSubmit, Stop, Interrupt and SessionEnd, no tool hooks), so a Codex chat's edits are never seen
+and never cause a refusal; a Codex chat's own commits are still checked against Claude Code chats' edits. Background
+commands that finish after their call returned, and other programs' writes, aren't recorded; a long command can claim a
+file another program wrote meanwhile; records with no chat count as unknown; a commit with no chat above it (the user's
+own terminal) is never refused. The `worktree-broker` skill walks a chat through this.
+
+The edit log is trimmed under a lock with an atomic replace once it passes 1 MiB: the newest 2,000 rows stay, and so
+does any older row the guard still needs (an edit no whole-file commit has cleared yet).
 
 ## Combined view of several worktrees (`integrate`, `integrate_status`, `integrate_list`)
 

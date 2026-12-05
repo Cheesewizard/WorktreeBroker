@@ -10,9 +10,11 @@ Where builds go (docs/builds.md, "Where builds go"): under the builds folder (pr
     Previews/<build id>/            preview_start's cached development players
     Players/<build id>[-label]/     build_player requests that pass only a file name
 
-Each bucket keeps the newest `builds.keep` (default 5) folders. Older ones are deleted when a new build is queued and by
-the hourly housekeeping, except a folder that a running process uses, a build still queued or building, and any folder
-holding a file named KEEP. Anything else under the builds folder, and any absolute output elsewhere, is never touched.
+Each bucket keeps the newest `builds.keep` (default 5) of the folders the broker made (named by a build id, BUILD_FOLDER).
+Older ones are deleted when a new build is queued and by the hourly housekeeping, except a folder that a running process
+uses, a build still queued or building, and any folder holding a file named KEEP. A folder put in a bucket by hand (any
+other name), anything else under the builds folder, and any absolute output elsewhere are never touched. An absolute
+output inside a bucket is refused, since its folder could not be told apart from the broker's own.
 """
 
 import json
@@ -31,6 +33,8 @@ STATES = ("request", "building", "result")
 DEFAULT_KEEP = 5
 PIN = "KEEP"
 TRASH_PREFIX = ".deleting-"
+# A folder the broker made in a bucket: <build id> or <build id>-<label slug>. Only these are ever pruned.
+BUILD_FOLDER = re.compile(r"(\d{8}-\d{6})-[0-9a-f]{6}(?:-[A-Za-z0-9-]+)?")
 
 
 def folder():
@@ -57,12 +61,6 @@ def players_folder():
     return root() / "Players"
 
 
-def _legacy_previews():
-    # Before 2026-11-24 previews went to Builds/WorktreeBroker/previews/<random hex>. Brokers still running the old code
-    # keep writing there until they restart, so that folder is pruned and read as part of the preview bucket.
-    return broker_state.REPOSITORY / "Builds" / "WorktreeBroker" / "previews"
-
-
 def keep_count():
     return max(1, int(_settings().get("keep", DEFAULT_KEEP)))
 
@@ -84,21 +82,32 @@ def _slug(label):
     return slug
 
 
-def request(output, development=False, target=None, requested_by=None, label=None, build_id=None):
+def _in_bucket(path):
+    resolved = Path(path).resolve()
+    return any(resolved.is_relative_to(bucket.resolve()) for bucket in (players_folder(), previews_folder()))
+
+
+def request(output, development=False, target=None, requested_by=None, label=None, build_id=None, prune_now=True,
+            _managed=False):
     """Queue a build. Returns the build id.
 
-    output: just the player's file name (for Windows the .exe, e.g. CoopAdventure.exe), which places it in
-    Players/<build id>[-label]/ where old builds are pruned; or an absolute path, which is left alone.
+    output: just the player's file name (for Windows the .exe, e.g. MyGame.exe), which places it in
+    Players/<build id>[-label]/ where old builds are pruned; or an absolute path outside the managed buckets, which is
+    left alone. prune_now=False leaves pruning to the caller (preview() prunes after releasing its queue lock).
+    _managed: preview() placing its own build in Previews/<build id>/.
     """
     build_id = _checked_id(build_id) if build_id else _new_id()
     output_path = Path(output)
     if not output_path.is_absolute():
         if output_path.name != str(output) or not output_path.suffix:
-            raise ValueError("output is either the player's file name alone (e.g. CoopAdventure.exe, built into "
+            raise ValueError("output is either the player's file name alone (e.g. MyGame.exe, built into "
                              "Builds/Players/<build id>/) or an absolute path (for Windows, the player's .exe)")
         output_path = players_folder() / (build_id + (f"-{_slug(label)}" if label else "")) / output_path.name
     elif label:
         raise ValueError("label only names the folder for a bare file name output; an absolute output names its own")
+    elif not _managed and _in_bucket(output_path):
+        raise ValueError(f"An absolute output inside {players_folder()} or {previews_folder()} would be pruned like the "
+                         "broker's own builds. Pass the file name alone to build there, or an absolute path elsewhere.")
     library = broker_state.REPOSITORY / "Library"
     if output_path.resolve().is_relative_to(library.resolve()):
         raise ValueError(f"Unity refuses player builds inside {library}. Use an output under Builds instead.")
@@ -110,11 +119,16 @@ def request(output, development=False, target=None, requested_by=None, label=Non
     temporary.write_text(json.dumps(body, indent=1), encoding="utf-8")
     # The editor only looks at *.request.json, so it never sees a half-written request.
     os.replace(temporary, directory / f"{build_id}.request.json")
+    if prune_now:
+        _prune_quietly()
+    return build_id
+
+
+def _prune_quietly():
     try:
         prune()
     except Exception:  # noqa: BLE001 - pruning must never fail a build request
         pass
-    return build_id
 
 
 def _record(path):
@@ -124,10 +138,16 @@ def _record(path):
         return {}
 
 
-def state(build_id):
-    """queued (with how many are ahead), building, or done with the editor's result."""
-    _checked_id(build_id)
-    directory = folder()
+def _mtime(path):
+    """A file's modification time, or None if it just vanished (the editor renames request files as it works)."""
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def _state_once(directory, build_id):
+    """One look at the build's files; None if they moved between two reads (the caller looks again)."""
     result = directory / f"{build_id}.result.json"
     if result.is_file():
         return {"build_id": build_id, "state": "done", **broker_state.read_json(result)}
@@ -136,11 +156,32 @@ def state(build_id):
         return {"build_id": build_id, "state": "building", "output": _record(building).get("output")}
     mine = directory / f"{build_id}.request.json"
     if mine.is_file():
-        queued = sorted(directory.glob("*.request.json"), key=lambda path: path.stat().st_mtime)
+        stamped = [(stamp, path) for path in directory.glob("*.request.json") if (stamp := _mtime(path)) is not None]
+        queued = [path for _, path in sorted(stamped)]
+        if mine not in queued:
+            return None  # claimed by the editor since is_file()
         running = [path.name.split(".")[0] for path in directory.glob("*.building.json")]
         return {"build_id": build_id, "state": "queued", "ahead": queued.index(mine) + len(running),
                 "output": _record(mine).get("output"),
                 "note": "The editor builds while idle: not in Play mode and not compiling."}
+    return None
+
+
+def state(build_id):
+    """queued (with how many are ahead), building, or done with the editor's result."""
+    _checked_id(build_id)
+    directory = folder()
+    # The editor renames request -> building -> result while we read; a file that vanishes between two reads is a
+    # move, not an error, so look again a few times before calling the build unknown.
+    for attempt in range(5):
+        try:
+            current = _state_once(directory, build_id)
+        except (FileNotFoundError, ValueError):  # gone, or a result being written
+            current = None
+        if current:
+            return current
+        if attempt < 4:
+            time.sleep(0.05)
     raise ValueError(f"No build {build_id} (unknown id, or its files were removed)")
 
 
@@ -170,11 +211,15 @@ def recent(limit=10):
     if not directory.is_dir():
         return []
     rows = []
-    for path in sorted(directory.glob("*.json"), key=lambda item: item.stat().st_mtime, reverse=True):
+    stamped = [(stamp, path) for path in directory.glob("*.json") if (stamp := _mtime(path)) is not None]
+    for _, path in sorted(stamped, key=lambda pair: pair[0], reverse=True):
         build_id, kind = path.name.split(".")[0], path.name.split(".")[1]
         if kind not in STATES or any(row["build_id"] == build_id for row in rows):
             continue
-        row = state(build_id)
+        try:
+            row = state(build_id)
+        except ValueError:
+            continue  # removed while we listed
         rows.append({key: row.get(key) for key in ("build_id", "state", "ok", "result", "output", "seconds", "ahead")
                      if row.get(key) is not None})
         if len(rows) >= limit:
@@ -187,12 +232,21 @@ def _key(path):
 
 
 def _built_at(path):
-    """When the build folder was made: its build id's timestamp, else (legacy hex names) the folder's creation time."""
-    match = re.match(r"(\d{8}-\d{6})-", path.name)
-    if match:
-        return time.mktime(time.strptime(match.group(1), "%Y%m%d-%H%M%S"))
-    info = path.stat()
-    return getattr(info, "st_birthtime", info.st_ctime)
+    """When the build folder was made: its build id's timestamp (only BUILD_FOLDER names are ever pruned)."""
+    return time.mktime(time.strptime(BUILD_FOLDER.fullmatch(path.name).group(1), "%Y%m%d-%H%M%S"))
+
+
+def _current_preview_result():
+    """The result file of the preview preview_start would hand out now (the newest good one), or None."""
+    directory = folder()
+    results = sorted(directory.glob("*.result.json"), reverse=True) if directory.is_dir() else ()
+    for path in results:
+        record = _record(path)
+        output = Path(record.get("output") or "")
+        if record.get("ok") and record.get("development") and _key(output.parent.parent) == _key(previews_folder()) \
+                and output.is_file():
+            return path
+    return None
 
 
 def _busy_folders():
@@ -205,14 +259,9 @@ def _busy_folders():
             if output:
                 busy.add(_key(Path(output).parent))
     # The preview preview_start would hand out now, even if newer preview builds failed.
-    caches = {_key(previews_folder()), _key(_legacy_previews())}
-    results = sorted(directory.glob("*.result.json"), reverse=True) if directory.is_dir() else ()
-    for path in results:
-        record = _record(path)
-        output = Path(record.get("output") or "")
-        if record.get("ok") and record.get("development") and _key(output.parent.parent) in caches and output.is_file():
-            busy.add(_key(output.parent))
-            break
+    current = _current_preview_result()
+    if current:
+        busy.add(_key(Path(_record(current)["output"]).parent))
     try:
         import psutil
 
@@ -226,22 +275,20 @@ def _busy_folders():
 
 
 def prune(keep=None):
-    """Delete all but the newest `keep` build folders in each managed bucket. Returns {bucket: [folders removed]}."""
+    """Delete all but the newest `keep` broker-made build folders in each managed bucket. Folders not named like a build
+    (BUILD_FOLDER), e.g. ones a user put there by hand, are left alone. Returns {bucket: [folders removed]}."""
     keep = keep_count() if keep is None else keep
     busy = _busy_folders()
     report = {}
-    for bucket, parents in (("previews", [previews_folder(), _legacy_previews()]), ("players", [players_folder()])):
+    for bucket, parent in (("previews", previews_folder()), ("players", players_folder())):
         builds, removed = [], []
-        for parent in parents:
-            if not parent.is_dir():
+        for child in parent.iterdir() if parent.is_dir() else ():
+            if not child.is_dir():
                 continue
-            for child in parent.iterdir():
-                if not child.is_dir():
-                    continue
-                if child.name.startswith(TRASH_PREFIX):
-                    shutil.rmtree(child, ignore_errors=True)  # left over from an interrupted delete
-                elif not child.name.startswith(".") and not (child / PIN).exists():
-                    builds.append(child)
+            if child.name.startswith(TRASH_PREFIX):
+                shutil.rmtree(child, ignore_errors=True)  # left over from an interrupted delete
+            elif BUILD_FOLDER.fullmatch(child.name) and not (child / PIN).exists():
+                builds.append(child)
         builds.sort(key=_built_at, reverse=True)
         for build in builds[keep:]:
             if _key(build) in busy:
@@ -259,6 +306,25 @@ def prune(keep=None):
     return report
 
 
+def prune_results(max_age, now=None):
+    """Delete queue result files older than max_age seconds, except the one behind the current preview (preview_start
+    finds its cached build through it). Returns how many were removed."""
+    now = time.time() if now is None else now
+    directory = folder()
+    keep = _current_preview_result()
+    removed = 0
+    for path in directory.glob("*.result.json") if directory.is_dir() else ():
+        stamp = _mtime(path)
+        if stamp is None or now - stamp <= max_age or (keep and _key(path) == _key(keep)):
+            continue
+        try:
+            path.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def preview(requested_by, refresh=False):
     """Use the last successful preview, or share one pending build across sessions."""
     config = broker_state.PROJECT.get("preview", {})
@@ -267,7 +333,7 @@ def preview(requested_by, refresh=False):
         raise RuntimeError("Configure preview.executable in the broker's project.json first.")
     directory = folder()
     cache = previews_folder()
-    caches = {_key(cache), _key(_legacy_previews())}
+    caches = {_key(cache)}
     cache.mkdir(parents=True, exist_ok=True)
     with locked_file(cache / "queue.lock"):
         ticket = cache / f"{executable}.latest.json"
@@ -294,22 +360,29 @@ def preview(requested_by, refresh=False):
             build_id, kind, _ = parts
             if kind == "result" and record.get("ok") and output.is_file() and not refresh:
                 return {"build_id": build_id, "state": "ready", "output": str(output), "cached": True}
-            if kind in {"request", "building"}:
-                pending = pending or state(build_id)
+            if kind in {"request", "building"} and not pending:
+                try:
+                    pending = state(build_id)
+                except ValueError:
+                    pass  # withdrawn or removed while we looked
         if pending:
             return pending
         build_id = _new_id()
         output = cache / build_id / executable
-        request(str(output), development=True, requested_by=requested_by, build_id=build_id)
+        # Pruning deletes multi-GB folders: do it after the lock is released, since other brokers wait at most 5 s for it.
+        request(str(output), development=True, requested_by=requested_by, build_id=build_id, prune_now=False,
+                _managed=True)
         broker_state.write_json(ticket, {"build_id": build_id})
-        return state(build_id)
+        queued = state(build_id)
+    _prune_quietly()
+    return queued
 
 
 SCHEMA = {"type": "object", "properties": {
     "output": {"type": "string", "description": "The player's file name alone (for Windows the .exe, e.g. "
-                                                "CoopAdventure.exe): it builds into Builds/Players/<build id>[-label]/, "
-                                                "where only the newest few builds are kept. Or an absolute path, which "
-                                                "is never cleaned up."},
+                                                "MyGame.exe): it builds into Builds/Players/<build id>[-label]/, "
+                                                "where only the newest few builds are kept. Or an absolute path outside "
+                                                "Builds/Players and Builds/Previews, which is never cleaned up."},
     "label": {"type": "string", "description": "Optional short name appended to the folder, e.g. voice-timing."},
     "development": {"type": "boolean", "description": "Development build (needed to drive it with player_* tools)."},
     "target": {"type": "string", "description": "Unity BuildTarget name, e.g. StandaloneWindows64. Default: the "

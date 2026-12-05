@@ -40,7 +40,8 @@ whose section is missing switches itself off ("not configured") instead of faili
 
 **`routes.json`** (optional; template: `routes.example.json`; `python install.py config` writes one) lists the worktrees the broker serves. Without it, the main route is the repository this folder sits in, on its current branch. The route with a
 `development_branch` is the main checkout: its `worktree` is the repository (default: the checkout this folder sits in,
-for example `<repo>/tools/WorktreeBroker`), and its editor is the one every chat shares.
+for example `<repo>/tools/WorktreeBroker` as a submodule; a standalone clone has no default and needs routes.json), and its
+editor is the one every chat shares.
 
 **`project.json`** (template: `project.example.json`) holds what differs between Unity projects:
 

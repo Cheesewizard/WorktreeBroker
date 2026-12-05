@@ -9,7 +9,7 @@ The broker keeps both small:
 
 | What | Cost |
 | --- | --- |
-| Tool definitions per chat | about 5,900 tokens (29 tools, measured before the nine build and player tools of 2026-11-17 were added) with the default `unity_mcp.tools: "lean"`; about 28,300 (66 tools) with `"all"` |
+| Tool definitions per chat | about 5,900 tokens (29 tools, measured before the nine build and player tools were added) with the default `unity_mcp.tools: "lean"`; about 28,300 (66 tools) with `"all"` |
 | `broker_status` | about 320 tokens: active chats of the last 6 hours, the lease and the build |
 | `sync_list` | id, label, worktree, age, first paths and file count per snapshot; `sync_preview` reads the full manifest |
 | Results | one compact JSON text, not pretty-printed and not sent twice |

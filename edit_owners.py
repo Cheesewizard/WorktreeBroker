@@ -1,14 +1,21 @@
 """Which chat edited which file, so a commit never sweeps in another chat's unfinished work.
 
-Why: chats share one checkout, and `commit.py` commits whole files. On 2026-12-04 one chat committed a shared
-docs file and took another chat's fresh entry with it. The session hook records every Edit/Write (any file type) in
+Why: chats share one checkout, and `commit.py` commits whole files, so one chat committing a shared docs file could take
+another chat's fresh entry with it. The session hook records every Edit/Write (any file type) in
 `.sessions/edits.jsonl` with the editing chat's identity: its client process (turn_end.chat_process: the nearest
 claude.exe/codex.exe/node.exe ancestor) and that process's start time, so a reused pid is never mistaken for it.
 
-`foreign_edits(root, paths, me)` lists edits to the named files made by other chats after the file's last commit.
-`commit.py` refuses those files unless the committer passes `include_others` or commits its own hunks with `patch`.
+`foreign_edits(root, paths, me)` lists edits to the named files made by other chats after the commit that last cleared
+them. `commit.py` refuses those files unless the committer passes `include_others` or commits its own hunks with `patch`.
 
-Shell commands' edits are recorded too (shell_edits.py, `"via": "shell"`). Limits: a background command's edits and
+What clears an edit: the file's newest commit, except a `--patch` commit, which took only the committing chat's hunks.
+commit.py records each patch commit (hash, files, chat) in `.sessions/patch-commits.jsonl`; such a commit clears only
+the committing chat's own edits to those files, so another chat's leftover lines stay protected until a whole-file
+commit (or its own patch commit) takes them.
+
+Shell commands' edits are recorded too (shell_edits.py, `"via": "shell"`). When two chats' shell commands ran at the
+same time and both touched a file, nobody knows whose change it is: such an edit is reported as ambiguous and only
+warned about, never refused. Limits: a background command's edits, Codex chats' edits (Codex gets no tool hooks) and
 other programs' edits aren't recorded; a commit run from a plain terminal (no chat above it) is never refused.
 """
 
@@ -16,6 +23,10 @@ import json
 import subprocess
 import time
 from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PATCH_COMMITS = HERE / ".sessions" / "patch-commits.jsonl"
+LOG_DEPTH = 200  # commits per file searched for the one that cleared an edit
 
 
 def chat_identity(chain=None):
@@ -37,13 +48,81 @@ def same_chat(a, b):
     return bool(a and b and a.get("pid") == b.get("pid") and abs(a.get("started", 0) - b.get("started", 0)) < 2)
 
 
-def _last_commit_time(root, relative):
-    result = subprocess.run(["git", "-C", str(root), "log", "-1", "--format=%ct", "--", relative], capture_output=True,
-                            text=True, stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+def _git_lines(root, *args):
     try:
-        return float(result.stdout.strip())
-    except ValueError:
-        return 0.0
+        result = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", stdin=subprocess.DEVNULL, timeout=20,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return result.stdout.splitlines() if result.returncode == 0 else []
+
+
+def tracked_spellings(root):
+    """{casefolded path: path as git tracks it} for the index and HEAD. Windows paths are case-insensitive, git's aren't,
+    so a path typed or logged in another case must be mapped back before git is asked about it."""
+    names = {}
+    for args in (("ls-tree", "-r", "-z", "--name-only", "--full-tree", "HEAD"), ("ls-files", "-z")):
+        for line in _git_lines(root, "-c", "core.quotepath=off", *args):
+            for name in line.split("\0"):
+                if name:
+                    names.setdefault(name.casefold(), name)
+    return names
+
+
+def record_patch_commit(commit, files, chat):
+    """commit.py: a --patch commit took only `chat`'s hunks of `files` (repository-relative). Never raises."""
+    try:
+        PATCH_COMMITS.parent.mkdir(parents=True, exist_ok=True)
+        with PATCH_COMMITS.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"time": round(time.time(), 3), "commit": commit, "files": list(files),
+                                     "chat": chat}) + "\n")
+    except OSError:
+        pass
+
+
+def patch_commits():
+    """{commit hash: {"files": set of casefolded relative paths, "chat": identity or None}}."""
+    found = {}
+    try:
+        lines = PATCH_COMMITS.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return found
+    for line in lines:
+        try:
+            row = json.loads(line)
+            found[row["commit"]] = {"files": {str(f).casefold() for f in row.get("files") or []}, "chat": row.get("chat")}
+        except (ValueError, KeyError, TypeError):
+            continue
+    return found
+
+
+def _commit_history(root, relative):
+    """[(hash, commit time)] newest first for the commits that touched `relative`."""
+    history = []
+    for line in _git_lines(root, "log", f"-{LOG_DEPTH}", "--format=%H %ct", "--", relative):
+        commit, _, stamp = line.partition(" ")
+        try:
+            history.append((commit, float(stamp)))
+        except ValueError:
+            continue
+    return history
+
+
+def _cleared_at(history, relative, chat, patches):
+    """Time of the newest commit that cleared `chat`'s edits to `relative`: any whole-file commit, or a patch commit
+    made by that same chat. 0 when there is none."""
+    key = relative.casefold()
+    for commit, stamp in history:
+        patch = patches.get(commit)
+        if patch is None or key not in patch["files"] or same_chat(patch["chat"], chat):
+            return stamp
+    return 0.0
+
+
+def _last_commit_time(root, relative):
+    history = _commit_history(root, relative)
+    return history[0][1] if history else 0.0
 
 
 def _edits():
@@ -62,33 +141,68 @@ def _edits():
     return rows
 
 
-def foreign_edits(root, paths, me, edits=None, commit_time=None):
-    """[{file, session, source, time, chat}] for the newest edit by each other chat to each named path (files or folders)
-    since that file's last commit. Empty when `me` is None (a terminal commit)."""
+def _overlaps(a, b):
+    """Two shell-edit rows whose command windows ([since, time]) overlap."""
+    try:
+        return a["since"] <= b["time"] and b["since"] <= a["time"]
+    except (KeyError, TypeError):
+        return False
+
+
+def foreign_edits(root, paths, me, edits=None, commit_time=None, patches=None):
+    """[{file, session, source, time, chat, via, ambiguous}] for the newest edit by each other chat to each named path
+    (files or folders) since the commit that cleared it. Empty when `me` is None (a terminal commit). `ambiguous`: every
+    such edit came from a shell command that ran while one of mine changed the same file, so it may be mine; the caller
+    warns about those instead of refusing. commit_time(relative) overrides the git lookup (tests)."""
     if not me:
         return []
     root = Path(root).resolve()
     targets = [(root / p).resolve() if not Path(p).is_absolute() else Path(p).resolve() for p in paths]
-    commit_time = commit_time or (lambda relative: _last_commit_time(root, relative))
-    found, since = {}, {}
-    for row in edits if edits is not None else _edits():
+    patches = patch_commits() if patches is None else patches
+    histories, spellings = {}, None
+    rows = list(edits if edits is not None else _edits())
+    parsed = []
+    for row in rows:
         chat = row.get("chat")
-        if not chat or same_chat(chat, me):
+        if not chat:
             continue  # older records have no chat: unknown, not foreign
         try:
             file = Path(row["file"]).resolve()
-        except (KeyError, OSError, TypeError):
+        except (KeyError, OSError, TypeError, ValueError):
             continue
         if not any(file == target or file.is_relative_to(target) for target in targets) or not file.is_relative_to(root):
             continue
         relative = file.relative_to(root).as_posix()
-        if relative not in since:
-            since[relative] = commit_time(relative)
-        if row.get("time", 0) > since[relative]:
-            found[(relative, chat["pid"])] = {"file": relative, "session": row.get("session"),
-                                              "source": row.get("source"), "time": row.get("time"), "chat": chat,
-                                              "via": row.get("via")}
-    return sorted(found.values(), key=lambda item: (item["file"], item["time"]))
+        if not file.exists():
+            # A deleted file keeps the casing of the edit log, which may not be git's: ask git in its own spelling.
+            if spellings is None:
+                spellings = tracked_spellings(root)
+            relative = spellings.get(relative.casefold(), relative)
+        parsed.append((row, chat, relative))
+    mine = [(row, relative) for row, chat, relative in parsed if same_chat(chat, me) and row.get("via") == "shell"]
+    found = {}
+    for row, chat, relative in parsed:
+        if same_chat(chat, me):
+            continue
+        if commit_time is not None:
+            since = commit_time(relative)
+        else:
+            if relative not in histories:
+                histories[relative] = _commit_history(root, relative)
+            since = _cleared_at(histories[relative], relative, chat, patches)
+        if row.get("time", 0) <= since:
+            continue
+        ambiguous = row.get("via") == "shell" and any(
+            other_relative.casefold() == relative.casefold() and _overlaps(row, other) for other, other_relative in mine)
+        key = (relative.casefold(), chat["pid"])
+        previous = found.get(key)
+        entry = {"file": relative, "session": row.get("session"), "source": row.get("source"), "time": row.get("time"),
+                 "chat": chat, "via": row.get("via"),
+                 "ambiguous": ambiguous and (previous is None or previous["ambiguous"])}
+        if previous is not None and (previous.get("time") or 0) > (row.get("time") or 0):
+            entry = dict(previous, ambiguous=entry["ambiguous"])
+        found[key] = entry
+    return sorted(found.values(), key=lambda item: (item["file"], item["time"] or 0))
 
 
 def describe(conflicts):
@@ -98,5 +212,7 @@ def describe(conflicts):
         who = {"claude": "Claude Code", "codex": "Codex"}.get(item.get("source"), "another chat")
         lines.append(f"{item['file']}: {who} chat {str(item.get('session') or '?')[:8]} (pid {item['chat']['pid']}) "
                      f"edited it at {when}{' with a shell command' if item.get('via') == 'shell' else ''}, "
-                     "after its last commit")
+                     "after its last commit"
+                     + (" (a shell command of yours ran at the same time, so it may be your change)"
+                        if item.get("ambiguous") else ""))
     return lines

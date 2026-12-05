@@ -14,11 +14,21 @@ LFS's). Repositories with pre-commit, prepare-commit-msg or commit-msg hooks are
 Other chats' edits: a named file that another chat edited (Edit/Write, recorded by the session hook) after the file's
 last commit is refused, naming that chat (edit_owners.py), because a whole-file commit would take its unfinished work.
 Either commit only your own hunks with --patch, or pass --include-others when taking theirs is deliberate (say so in
-the message). A commit with no chat above it (the owner's terminal) is never refused.
+the message). A commit with no chat above it (the user's own terminal) is never refused. An edit that may be either
+chat's (two shell commands changed the file at the same time) is only warned about (`ambiguous_edits`).
 
 --patch <file> commits exactly the hunks in a patch (`git diff` output, paths relative to the repository), applied to
 the private index with `git apply --cached`; the working tree keeps everything, so the other chat's lines stay
-uncommitted for it. Make one with `git diff -- <file> > mine.patch` and delete the hunks that aren't yours.
+uncommitted for it. Make one with `git diff -- <file> > mine.patch` and delete the hunks that aren't yours; zero-context
+patches (`git diff -U0`) apply too (`--unidiff-zero`; every hunk header is recounted and renumbered from the hunks
+kept, see _renumber). A patch commit is recorded (edit_owners.record_patch_commit) so it
+clears only this chat's edits to those files: the other chat's leftover lines stay protected from a later whole-file
+commit.
+
+Named paths are matched to git's spelling: on Windows `assets/foo.cs` is the tracked `Assets/Foo.cs` (`case_resolved`
+in the result). A named path the shared index has staged as deleted (`git rm --cached`, for example a submodule whose
+folder is still on disk) is committed as a deletion, like --untrack, and the files stay on disk (`staged_deletions`);
+without this the private index would add it back from disk and the shared index's deletion would be reset away.
 
 CLI: python tools/WorktreeBroker/commit.py -m "message" [-C <checkout>] [--dry-run] [--untrack <path>]
      [--patch <file>] [--include-others] -- <path> ...
@@ -29,6 +39,7 @@ CLI: python tools/WorktreeBroker/commit.py -m "message" [-C <checkout>] [--dry-r
 import argparse
 import msvcrt
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -96,14 +107,122 @@ def _check_hooks(root):
 
 def _changed(root, paths):
     """Paths among `paths` that differ from HEAD in the working tree (incl. new and deleted files)."""
-    out = _git(root, "status", "--porcelain", "-uall", "--", *paths).stdout
-    return [line[3:].strip().strip('"') for line in out.splitlines() if len(line) > 3]
+    out = _git(root, "status", "--porcelain", "-uall", "-z", "--", *paths).stdout
+    found, skip = [], False
+    for entry in out.split("\0"):
+        if skip:  # the source path of a rename or copy
+            skip = False
+            continue
+        if len(entry) < 4:
+            continue
+        found.append(entry[3:])
+        skip = "R" in entry[:2] or "C" in entry[:2]
+    return found
+
+
+def _relative(root, path):
+    """`path` (absolute, or relative to the repository) relative to the repository, posix, in the spelling given."""
+    full = Path(path) if Path(path).is_absolute() else Path(root) / path
+    return Path(os.path.relpath(os.path.abspath(full), os.path.abspath(root))).as_posix()
+
+
+def _match_case(root, paths):
+    """Named paths in git's spelling when they differ from a tracked path only by case (Windows paths ignore case,
+    git pathspecs don't, so `git add -- assets/foo.cs` would silently commit nothing). Returns (paths, {given: tracked})."""
+    import edit_owners
+
+    spellings = edit_owners.tracked_spellings(root)
+    exact = set(spellings.values())
+    resolved, changes = [], {}
+    for path in paths:
+        relative = _relative(root, path)
+        if relative in exact or any(name.startswith(relative + "/") for name in exact):
+            resolved.append(path)
+            continue
+        if relative.casefold() in spellings:
+            tracked = spellings[relative.casefold()]
+        else:
+            prefix = relative.casefold() + "/"
+            folders = {name[:len(relative)] for key, name in spellings.items() if key.startswith(prefix)}
+            if len(folders) > 1:
+                raise ValueError(f"{path!r} matches tracked folders spelled differently ({', '.join(sorted(folders))}); "
+                                 "name the exact spelling.")
+            tracked = folders.pop() if folders else None
+        if tracked is None:
+            resolved.append(path)  # not tracked in any case: a new file
+            continue
+        resolved.append(tracked)
+        changes[str(path)] = tracked
+    return resolved, changes
+
+
+def _staged_deletions(root, paths):
+    """Repository-relative paths under `paths` that the shared index has staged as deleted (git rm --cached)."""
+    if not paths:
+        return []
+    out = _git(root, "-c", "core.quotepath=off", "diff", "--cached", "--name-status", "-z", "--no-renames", "--",
+               *paths).stdout
+    fields = out.split("\0")
+    return [fields[i + 1] for i in range(0, len(fields) - 1, 2) if fields[i] == "D"]
 
 
 def _patch_paths(root, patch):
     """Repository-relative paths a patch touches (git apply --numstat)."""
     out = _out(root, "apply", "--numstat", "-z", str(patch))
     return [field.split("\t")[-1] for field in out.split("\0") if "\t" in field]
+
+
+HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$", re.DOTALL)
+
+
+def _hunk_line(bare):
+    return bare[:1] in (" ", "-", "+", "\\") or bare == ""
+
+
+def _renumber(text):
+    """The patch with every hunk header recounted and its new-side start recomputed from the hunks kept before it.
+    Deleting other chats' hunks leaves the new-side numbers of later hunks off by their size, and git apply starts its
+    search at the new-side line: a context hunk still finds its place, but a zero-context addition (`git diff -U0`) has
+    nothing to match and would land that many lines off."""
+    lines = text.splitlines(keepends=True)
+    out, offset, index = [], 0, 0
+    while index < len(lines):
+        line = lines[index]
+        bare = line.rstrip("\r\n")
+        if bare.startswith("diff "):
+            offset = 0
+        match = HUNK.match(bare)
+        if not match:
+            out.append(line)
+            index += 1
+            continue
+        end = index + 1
+        while end < len(lines):
+            current = lines[end].rstrip("\r\n")
+            next_line = lines[end + 1] if end + 1 < len(lines) else ""
+            if (current.startswith(("@@", "diff ")) or not _hunk_line(current)
+                    or (current.startswith("--- ") and next_line.startswith("+++ "))):
+                break
+            end += 1
+        while end > index + 1 and lines[end - 1].rstrip("\r\n") == "":
+            end -= 1  # blank lines after the last hunk belong to no hunk
+        body = lines[index + 1:end]
+        kinds = [b.rstrip("\r\n")[:1] or " " for b in body]
+        old_count = sum(1 for kind in kinds if kind in " -")
+        new_count = sum(1 for kind in kinds if kind in " +")
+        old_start = int(match.group(1))
+        if old_count == 0:
+            new_start = old_start + 1 + offset
+        elif new_count == 0:
+            new_start = old_start - 1 + offset
+        else:
+            new_start = old_start + offset
+        ending = line[len(bare):] or "\n"
+        out.append(f"@@ -{old_start},{old_count} +{max(new_start, 0)},{new_count} @@{match.group(5)}{ending}")
+        out.extend(body)
+        offset += new_count - old_count
+        index = end
+    return "".join(out)
 
 
 def _build(root, head, paths, message, untrack=(), patch=None):
@@ -117,7 +236,11 @@ def _build(root, head, paths, message, untrack=(), patch=None):
         if paths:
             _git(root, "add", "-A", "--", *paths, env=env)
         if patch:
-            applied = _git(root, "apply", "--cached", "--recount", "--whitespace=nowarn", str(patch), env=env, check=False)
+            renumbered = Path(tmp) / "renumbered.patch"
+            renumbered.write_bytes(_renumber(Path(patch).read_bytes().decode("utf-8", errors="surrogateescape"))
+                                   .encode("utf-8", errors="surrogateescape"))
+            applied = _git(root, "apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", str(renumbered),
+                           env=env, check=False)
             if applied.returncode != 0:
                 raise RuntimeError("The patch does not apply to HEAD (it must be `git diff` output against the last "
                                    f"commit, paths relative to the repository): {applied.stderr.strip()[:400]}")
@@ -132,18 +255,20 @@ def _build(root, head, paths, message, untrack=(), patch=None):
 
 
 def _guard(root, paths, me=None):
-    """Refuse named files that another chat edited since their last commit (edit_owners.py)."""
+    """Refuse named files that another chat edited since their last commit (edit_owners.py). Returns the edits that
+    may be either chat's (overlapping shell commands): those are warned about, not refused."""
     import edit_owners
 
-    me = edit_owners.chat_identity() if me is None else me
-    conflicts = edit_owners.foreign_edits(root, paths, me)
+    found = edit_owners.foreign_edits(root, paths, me)
+    conflicts = [item for item in found if not item.get("ambiguous")]
     if conflicts:
         raise RuntimeError("Another chat has uncommitted edits in these files, and a whole-file commit would take them:\n- "
                            + "\n- ".join(edit_owners.describe(conflicts))
                            + "\nCommit only your hunks: `git diff -- <file> > mine.patch`, delete the hunks that aren't "
                              "yours, then commit with --patch mine.patch (commit_paths: patch). If taking theirs is "
-                             "deliberate (they asked, or their chat is gone and the owner agreed), pass --include-others "
+                             "deliberate (they asked, or their chat is gone and the user agreed), pass --include-others "
                              "(commit_paths: include_others) and say so in the message.")
+    return [item for item in found if item.get("ambiguous")]
 
 
 def commit(root, paths, message, dry_run=False, untrack=(), patch=None, include_others=False, me=None):
@@ -164,14 +289,32 @@ def commit(root, paths, message, dry_run=False, untrack=(), patch=None, include_
                              "repository itself, a path outside it, or a git pathspec.")
     if not message.strip():
         raise ValueError("A commit message is required.")
+    paths, case_resolved = _match_case(root, paths)
+    untrack, untrack_resolved = _match_case(root, untrack)
+    case_resolved.update(untrack_resolved)
+    # A named path staged as deleted in the shared index is committed as a deletion (files kept), not re-added.
+    staged_deletions = [p for p in _staged_deletions(root, paths) if p not in untrack]
+    # Only a path named exactly is taken as a removal: a deletion staged somewhere under a named folder may be another
+    # chat's, so name it (or --untrack it) to commit it.
+    named = {_relative(root, p).casefold() for p in paths}
+    hidden = [p for p in staged_deletions if p.casefold() not in named]
+    if hidden:
+        raise RuntimeError("Staged as deleted under a folder you named, but not named itself: " + ", ".join(hidden)
+                           + ". Name each removal (or pass --untrack) to commit it, or unstage it with git first.")
+    if staged_deletions:
+        untrack = [*untrack, *staged_deletions]
+        paths = [p for p in paths if _relative(root, p) not in staged_deletions]
     branch = _out(root, "symbolic-ref", "-q", "--short", "HEAD", check=False)
     if not branch:
         raise RuntimeError("HEAD is detached; switch to a branch first.")
     if _git(root, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False).returncode == 0:
         raise RuntimeError("A merge is in progress in this checkout; finish it with git first.")
     _check_hooks(root)
-    if not include_others:
-        _guard(root, paths, me)
+    if (not include_others or patch) and me is None:
+        import edit_owners
+
+        me = edit_owners.chat_identity()
+    ambiguous = [] if include_others else _guard(root, paths, me)
     patched = _patch_paths(root, patch) if patch else []
     with CheckoutLock(root):
         for attempt in range(RETRIES):
@@ -180,10 +323,17 @@ def commit(root, paths, message, dry_run=False, untrack=(), patch=None, include_
             if new is None:
                 return {"committed": False, "reason": "None of these paths differ from HEAD.", "paths": [*paths, *patched]}
             if dry_run:
-                return {"committed": False, "dry_run": True, "branch": branch, "files": files.splitlines()}
+                return {"committed": False, "dry_run": True, "branch": branch, "files": files.splitlines(),
+                        **({"staged_deletions": staged_deletions} if staged_deletions else {}),
+                        **({"case_resolved": case_resolved} if case_resolved else {})}
             swap = _git(root, "update-ref", "-m", f"commit (broker): {message.splitlines()[0][:80]}", "HEAD", new, head,
                         check=False)
             if swap.returncode == 0:
+                if patched:
+                    import edit_owners
+
+                    # This commit took only my hunks: it must not clear other chats' edits to these files.
+                    edit_owners.record_patch_commit(new, patched, me)
                 break
             time.sleep(0.3)  # another commit landed in between: rebuild on the new HEAD
         else:
@@ -210,6 +360,16 @@ def commit(root, paths, message, dry_run=False, untrack=(), patch=None, include_
         result["left_uncommitted"] = _changed(root, patched)  # the hunks the patch left out, still on disk
     if include_others:
         result["included_others"] = True
+    if case_resolved:
+        result["case_resolved"] = case_resolved
+    if staged_deletions:
+        result["staged_deletions"] = staged_deletions
+        result["note"] = ("These paths were staged as deleted in the shared index, so the commit deletes them from git "
+                          "and keeps the files on disk (like --untrack): " + ", ".join(staged_deletions))
+    if ambiguous:
+        import edit_owners
+
+        result["ambiguous_edits"] = edit_owners.describe(ambiguous)
     return result
 
 

@@ -4,9 +4,9 @@ Pages, chat states, the editor line, machine headroom and token usage. Part of [
 
 Run `python dashboard.py` or double-click `Open Dashboard.cmd`.
 
-**Layout.** A docked page rail on the left (Overview, Worktrees, Activity, Machine, Usage), a header with three status chips (editor, chats,
-memory; click one to open its page) and a status bar. Badges on the rail count chats that need you or are working,
-calls that failed or were cut off in the last hour, and low memory. Styling is `dashboard_ui.py` (one palette, ttk
+**Layout.** A docked page rail on the left (Overview, Worktrees, Activity, Machine, Usage), a header with four status chips (editor, chats,
+CPU, memory; click one to open its page) and a status bar. Badges on the rail count chats that need you (working chats
+are the chats chip's job), calls that failed or were cut off in the last hour, and low memory. Styling is `dashboard_ui.py` (one palette, ttk
 styles on Tk's `clam` theme, cards, pills, meters; no third-party theme). The window is DPI aware, so pixel sizes go
 through `dashboard_ui.px` to scale with the display.
 
@@ -16,7 +16,8 @@ through `dashboard_ui.px` to scale with the display.
   closed in the last 6 h), named by its own title, with its state, worktree, last Unity call and when it last changed.
   At the bottom the shared editor (a state pill, only the lines that say something: a running call, the lease, Play
   mode, the compile, when it was last used; **Free the editor** appears only when there is Play mode or a lease to end)
-  and memory (RAM, reserved memory and the discrete GPU's video memory; a warning only for a problem that stops work).
+  and memory (RAM, reserved memory and the discrete GPU's video memory; a warning only for a problem that stops work,
+  and a red line for any part of the machine sample that couldn't be read).
   The header chips are hidden on Overview because the sentence says the same. Double-click a chat to open it on the
   Worktrees page.
 - **Worktrees.** The table below, with a name/branch filter and **Show idle worktrees** (off by default: a worktree is
@@ -27,10 +28,12 @@ through `dashboard_ui.px` to scale with the display.
 - **Activity.** The call log (`.runs/activity.jsonl`) and the guard's actions (`editor-guard.jsonl`, in `<project>/Library/WorktreeBroker/`), newest first:
   time, chat, worktree, tool, duration and result. Slow calls (60 s+) are amber; failed calls are red with the error
   message (the log now keeps it, never arguments or results); calls the broker cut off at their limit say so. Filter by
-  editor calls, problems or guard actions; the summary gives the last hour's calls, failures and longest call.
+  editor calls, problems or guard actions; the summary gives the last hour's calls, failures and longest call. The logs
+  are checked every 3 s but parsed only when their size or modification time changed, and the table is rebuilt only
+  while the Activity page is showing; on other pages only the rail badge is recounted.
 - **Machine.** First what can be started and what limits it, then CPU, memory and one card per GPU (copies of one GPU
-  that DXGI lists under extra LUIDs without memory counters are folded; an integrated GPU's always-full carve-out is
-  drawn grey, not red), the GPU caveat once, every Unity process with its helpers and GPU memory, and the largest
+  that DXGI lists under extra LUIDs without memory counters are folded; a GPU Windows reports as integrated has its
+  always-full carve-out drawn grey, not red), the GPU caveat once, every Unity process with its helpers and GPU memory, and the largest
   process groups.
 
 **Worktrees page.** One row per worktree of the project, with its AI chats under it, named by their MCP client (Claude Code,
@@ -83,9 +86,12 @@ then one row per Unity editor or project player on the machine (not only the wor
 (import workers, shader compilers and similar) folded in. An editor whose project isn't a worktree is marked **not a
 worktree** in amber. Every header sorts.
 
-**Memory on each GPU** (2026-11-21). Each hardware adapter enumerated by DXGI has its own card, including adapters with
+**Memory on each GPU.** Each hardware adapter enumerated by DXGI has its own card, including adapters with
 zero dedicated memory and identical cards with different adapter LUIDs. Overview and Machine show dedicated and shared
-usage separately against that adapter's reported capacities. No GPU type is inferred from its memory size.
+usage separately against that adapter's reported capacities. No GPU type is inferred from its memory size (an integrated
+GPU can have a large carve-out): integrated or discrete is Windows' own answer, DXCore's `IsIntegrated` adapter property
+(`gpu_adapters.py`). A GPU DXCore can't answer for is marked **type unknown** and is never used as the Overview's
+discrete GPU; with no GPU known to be discrete, the Overview shows no GPU meter.
 
 Each GPU card lists processes with nonzero dedicated or shared usage, biggest first (six at most, then "+N more"),
 with both counters shown separately in MiB. Each process includes what it runs: the model
@@ -101,14 +107,16 @@ Memory` for the same LUID. Cross-process allocations (such as an imported VRAM p
 holder and model server: process figures must not be summed to estimate physical usage. See Microsoft's
 [GPU counter explanation](https://devblogs.microsoft.com/directx/gpus-in-the-task-manager/).
 
-Memory is measured two ways, because they answer different questions (2026-11-16: C: filled when the page file grew to
-47 GB under 72 GB of commit, while the page still showed the editor at its 5 GiB working set):
+Memory is measured two ways, because they answer different questions (the working set alone can look fine while
+reserved memory grows the page file until its drive fills):
 
 - **In RAM** is the working set: what sits in physical memory now. It decides whether things page.
 - **Reserved** is private commit (Task Manager's *Commit size*): memory a process has reserved that RAM plus the page
   file must back. Windows refuses, or grows the page file, when the total reaches the commit limit. A parked editor
   can reserve 12 GB with a 3 GB working set, so the table and the "largest process groups" footer sort by reserved and
   show in-RAM next to it. Both come from the same process-table call (`procs.py`: `WorkingSetSize`, `PagefileUsage`).
+That call uses the x64 layout; on a 32-bit Python, or when the call fails, `procs.py` reads the same table with psutil
+instead (one open per process: seconds per sample on a busy machine), and the Machine page says so.
 
 The **Memory card** shows RAM, reserved against the commit limit (with the headroom), the **page file** (size on disk,
 in use, peak, system-managed or fixed; amber once it is bigger than RAM, red at twice RAM) and **free space on the page
@@ -130,13 +138,25 @@ of the limit or more, a grown page file, and a nearly full page-file drive.
 
 **CPU** is a share of the whole machine (all logical processors), like Task Manager, averaged over the time since the
 previous sample (5 s while the Overview or Machine page is open), so the first sample after opening shows "measuring".
+A sample less than 0.5 s after the previous one (a page opened just as a poll was due) reuses the last figures.
 It appears as a header chip, a meter on the Overview, a card on the Machine page (all processes, and the Unity editors
 and players together), a **CPU with helpers** column, and the busiest process groups under the table. Per-process CPU
 time comes from the same process-table call (user plus kernel time), keyed by pid and start time so a reused pid never
 borrows another process's time; the machine total is Windows' own (psutil). The per-process sum runs below the total:
 interrupt time and processes that exited during the interval belong to no running process. The process table, page files,
 memory counters and disk free take about 0.1 s together, because the whole process table comes from one Windows call (`procs.py`,
-`NtQuerySystemInformation`); the GPU memory counters take most of a sample (about 1.7 s on a busy machine).
+`NtQuerySystemInformation`). The GPU memory counters use one PDH query kept open between samples, with a
+wildcard-instance counter per category and field: PDH expands the wildcard at each collection, so GPU processes started
+after the dashboard opened appear and exited ones drop out, and a sample reads them in a few milliseconds (opening the
+query the first time takes about a second).
+
+**Sampling failures.** Each part of a sample (GPU counters, process table, CPU, memory counters, page file) is read on
+its own. A part that fails is shown as unavailable with a red line on the Overview memory card and the Machine page
+naming it and the error, while the other figures stay live. If the whole sample fails, the same line says when the
+figures shown were taken, and the next poll retries.
+
+**Closing.** Closing the window cancels queued background work. Work already running (the first usage scan can take
+minutes, a git or editor call seconds) isn't waited for: the process ends as soon as the window is gone.
 
 **Refresh failures.** `git worktree list` has a 5 s limit. When it times out (the machine is busy or paging), the
 dashboard keeps the last worktree list so editor and chat states stay live, retries the list every 2 s, and the status

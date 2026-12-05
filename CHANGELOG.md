@@ -9,7 +9,7 @@ Worktree Broker for Unity.
 - Dashboard Overview and Machine reworked so they answer questions instead of listing readings: a summary sentence
   (what needs you, the editor, room to start more), chats named by their own titles with their last Unity call, a
   compact editor card with the compile folded in, and memory reduced to RAM, reserved memory and the discrete GPU.
-  Machine leads with what can be started, folds phantom copies of one GPU (the 780M showed four times), says the GPU
+  Machine leads with what can be started, folds phantom copies of one GPU (an iGPU can be listed several times), says the GPU
   caveat once and keeps room for the Unity process table. "Reserved (commit)" is now "Reserved memory".
 - Commits never take another chat's edits silently: the session hook records every Edit/Write with the editing chat,
   and `commit.py`/`commit_paths` refuse a file another chat edited since its last commit, naming it. `--patch`
@@ -47,10 +47,37 @@ Worktree Broker for Unity.
   Unity row and the largest process groups, sorted by reserved; the page file's size, use, peak and sizing; free space on
   its drive; leftover helper processes; and "room for more" from the tighter of spare RAM and spare commit, saying which.
 - GPU cards list what holds memory on each card, with the model each process runs (from `-m`/`--model`, a model file
-  argument, a `--config` JSON's `models`, or a Python script name), and flag **spill**: on a discrete card, a process with
-  512 MiB or more of its GPU memory in shared (system) memory. Spill shows on the card, on the Overview meter (amber) and
-  as a banner.
+  argument, a `--config` JSON's `models`, or a Python script name). Model residency and spill are reported as
+  **unverified**: Windows' counters can't tell spilled model memory from ordinary shared use, so no spill warning is given.
 - A `git worktree list` timeout keeps the last list, retries every 2 s and says why; a recovered refresh clears the line.
+
+### Fixes (audit before release)
+
+- Commits: a path staged as deleted (`git rm --cached`, e.g. a submodule whose folder is still on disk) is committed as
+  a removal instead of being re-added; a path typed in a different case resolves to git's spelling; `-U0` and trimmed
+  `--patch` files apply (hunks are renumbered); a `--patch` commit no longer clears another chat's leftover lines in
+  that file; staged deletions and renames are read with `-z`.
+- Edit guard: shell-command edits are stamped per tool call, never matched to a stale stamp, skip Unity/package churn
+  (`*.meta`, `ProjectSettings/`, `packages-lock.json`, `Library/`...), and edits from overlapping shell commands of two
+  chats are reported as ambiguous instead of refused. The edit log is trimmed atomically under a lock. Codex edits are
+  not recorded (documented).
+- `install.py claude-hooks --write` replaces only this folder's hooks (or ones whose file is gone) and keeps the rest of
+  each hook entry. `install.py config --project <checkout>` sets up a standalone clone; without `routes.json` a
+  standalone clone now says so instead of treating its own repository as the game.
+- The Unity-MCP block hook fails closed when the broker config can't be read.
+- Players: `player_command`, `player_log` and `player_stop` without `run_id` act only on this chat's players; the
+  launch-folder wait no longer eats the 90 s start-up budget; one watchdog per player.
+- Turn end stops Play mode only when the chat's lease was still live, never after it lapsed.
+- Builds: old builds are pruned after the queue lock is released (`preview_start` no longer fails behind a prune); only
+  folders the broker made are pruned, and an absolute output inside `Builds/Players` or `Builds/Previews` is refused;
+  status and list calls tolerate request files moving; housekeeping removes stale turn marks, launch locks and old build
+  results.
+- Dashboard: GPU processes started after the dashboard opened now appear; one failing section (GPU, processes, page
+  file...) shows an error line and the rest stays live; integrated vs discrete GPU comes from DXCore, never memory size
+  ("type unknown" otherwise); closing the window ends the process at once; the Activity log is reparsed only when it
+  changes; GPU sampling keeps its query open (about 0.9 s to 0.03 s per sample); a quick resample keeps the last CPU
+  figure; process list falls back to psutil when the native call fails.
+- Game-specific examples and dated anecdotes removed from code, docs and test fixtures.
 
 ## 0.1.0 (2026-11-15)
 
