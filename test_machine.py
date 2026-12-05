@@ -16,6 +16,22 @@ import procs
 GIB = 2 ** 30
 
 
+
+def tk_root():
+    """A hidden Tk root for the dashboard tests. Tk sometimes fails to read its own library files on Windows
+    (`couldn't read file ... init.tcl` / `msgs/en_gb.msg`), locally and on CI runners, with nothing wrong in the
+    dashboard; retry, then skip rather than fail, since these tests check dashboard logic, not the Tk install."""
+    import tkinter as tk
+    for attempt in range(3):
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            return root
+        except tk.TclError as error:
+            last = error
+            time.sleep(0.5)
+    pytest.skip(f"Tk could not start: {str(last).splitlines()[0]}")
+
 def proc(name, ws_gib, commit_gib, ppid=1, created=100.0):
     return {"name": name, "ppid": ppid, "ws": int(ws_gib * GIB), "commit": int(commit_gib * GIB), "created": created,
             "cpu": 0.0}
@@ -290,8 +306,7 @@ def test_dashboard_renders_all_adapters_and_restores_cards_without_changing_focu
     from dashboard import Dashboard
     import dashboard_ui as ui
 
-    root = tk.Tk()
-    root.withdraw()
+    root = tk_root()
     try:
         dashboard = Dashboard.__new__(Dashboard)
         dashboard.fonts = ui.apply(root)
@@ -444,8 +459,7 @@ def test_sample_errors_show_on_overview_and_machine_then_clear():
     from dashboard import Dashboard
     import dashboard_ui as ui
 
-    root = tk.Tk()
-    root.withdraw()
+    root = tk_root()
     try:
         dashboard = Dashboard.__new__(Dashboard)
         dashboard.fonts = ui.apply(root)
@@ -477,8 +491,7 @@ def test_activity_log_is_parsed_only_when_it_changes_and_drawn_only_when_shown(t
     log, guard = tmp_path / "activity.jsonl", tmp_path / "guard.jsonl"
     log.write_text(json.dumps({"time": time.time(), "tool": "run_tests", "ok": False, "seconds": 2,
                                "error": "boom"}) + "\n", encoding="utf-8")
-    root = tk.Tk()
-    root.withdraw()
+    root = tk_root()
     try:
         dashboard = Dashboard.__new__(Dashboard)
         dashboard.root, dashboard.fonts = root, ui.apply(root)

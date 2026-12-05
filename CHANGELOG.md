@@ -2,10 +2,10 @@
 
 Worktree Broker for Unity.
 
-## Unreleased
+## 0.2.0 (2026-12-05)
 
-- The Unity package id is now `com.philipigo.worktreebroker` (was `com.worktreebroker.unity`), with Philip Igo as
-  author and in the LICENSE. Rename the key in your project's `Packages/manifest.json`.
+- The Unity package id is now `com.philipigo.worktreebroker` (was `com.worktreebroker.unity`). Rename the key in your
+  project's `Packages/manifest.json`.
 - Dashboard Overview and Machine reworked so they answer questions instead of listing readings: a summary sentence
   (what needs you, the editor, room to start more), chats named by their own titles with their last Unity call, a
   compact editor card with the compile folded in, and memory reduced to RAM, reserved memory and the discrete GPU.
@@ -22,7 +22,6 @@ Worktree Broker for Unity.
 - `worktree-broker` skill (`skills/worktree-broker/SKILL.md`), installed into a project's `.claude/skills/` by
   `python install.py claude` and into `~/.codex/skills/` by `python install.py codex`: holding the editor and players only while in use, what each refusal means and how to
   resolve it, and committing in a shared checkout.
-
 - Build retention and layout: managed builds go to `Builds/Previews/<build id>/` (`preview_start`) and
   `Builds/Players/<build id>[-label]/` (`build_player` with a bare file name and optional `label`). Each folder keeps the
   newest `builds.keep` (default 5); older ones are deleted on each new request and by housekeeping, never one that is
@@ -53,6 +52,8 @@ Worktree Broker for Unity.
 
 ### Fixes (audit before release)
 
+- `requirements.txt` lists Pillow: the broker loads its capture module at startup, so without Pillow it failed to start
+  (`No module named 'PIL'`). Rerun `python -m pip install -r requirements.txt` when upgrading.
 - Commits: a path staged as deleted (`git rm --cached`, e.g. a submodule whose folder is still on disk) is committed as
   a removal instead of being re-added; a path typed in a different case resolves to git's spelling; `-U0` and trimmed
   `--patch` files apply (hunks are renumbered); a `--patch` commit no longer clears another chat's leftover lines in

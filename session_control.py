@@ -59,7 +59,7 @@ def session_host():
     with connect(url, additional_headers=headers, open_timeout=3, close_timeout=1,
                  proxy=None, max_size=8 * 1024 * 1024) as socket:
         client = AppServer(socket)
-        client.request("initialize", clientInfo={"name": "worktree-broker-dashboard", "version": "0.1.0"})
+        client.request("initialize", clientInfo={"name": "worktree-broker-dashboard", "version": "0.2.0"})
         socket.send(json.dumps({"method": "initialized"}))
         yield client
 

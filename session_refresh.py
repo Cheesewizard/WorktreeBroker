@@ -50,7 +50,7 @@ def recorded_host():
         socket = StdioSocket(process)
         server = AppServer(socket)
         try:
-            server.request("initialize", clientInfo={"name": "worktree-broker-dashboard-refresh", "version": "0.1.0"})
+            server.request("initialize", clientInfo={"name": "worktree-broker-dashboard-refresh", "version": "0.2.0"})
             socket.send(json.dumps({"method": "initialized"}))
             yield server
         finally:

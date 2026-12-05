@@ -1,6 +1,6 @@
 {
   "name": "com.philipigo.worktreebroker",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "displayName": "Worktree Broker for Unity",
   "description": "Editor side of the Worktree Broker for Unity: compile reports, live stylesheet and view reload, off-screen captures with layout facts, and an idle Play mode guard, so many AI chats in their own git worktrees can share one Unity editor.",
   "unity": "6000.0",
