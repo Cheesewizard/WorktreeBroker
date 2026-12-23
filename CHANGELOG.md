@@ -7,6 +7,8 @@ Worktree Broker for Unity.
 - `builds.keep` (default 5) is now one limit across `Builds/Previews` and `Builds/Players`, not five in each, and an
   absolute build output anywhere inside the builds folder is refused. Builds sent to other folders there were never
   deleted and filled the disk.
+- Fixed empty `.git/index.lock` files left in the project: the shell-command hook's `git status` could be killed at the
+  hook's time limit while it held the optional index lock. The broker now runs git with `GIT_OPTIONAL_LOCKS=0`.
 
 ## 0.2.0 (2026-12-05)
 

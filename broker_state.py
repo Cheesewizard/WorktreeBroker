@@ -1,6 +1,7 @@
 """Local state shared by the dashboard, lifecycle hooks, and MCP."""
 
 import json
+import os
 from hashlib import sha256
 from pathlib import Path
 import subprocess
@@ -8,6 +9,11 @@ import time
 from uuid import uuid4
 
 
+
+# `git status` and `git diff` take .git/index.lock just to save refreshed file times, and hold it, empty, while they scan
+# the checkout. A hook killed at its time limit in that window left the lock behind, and git's file list could not be
+# updated until someone deleted it. Git's own setting for background tools; adds, commits and resets still lock.
+os.environ["GIT_OPTIONAL_LOCKS"] = "0"
 
 HERE = Path(__file__).resolve().parent
 RUNS = HERE / ".runs"

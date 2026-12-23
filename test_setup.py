@@ -356,6 +356,20 @@ def test_parallel_shell_calls_keep_their_own_stamps(repo, shell_log):
     assert [p.name for p in shell_edits.after("s1", "claude", repo, ME, tool_use_id="early")] == ["mid.txt"]
 
 
+def test_looking_for_shell_edits_never_takes_the_index_lock(repo):
+    import shell_edits
+
+    tracked = repo / "Assets" / "A.cs"
+    index = repo / ".git" / "index"
+    os.utime(tracked, (1_000_000_000, 1_000_000_000))  # stale file times: a plain `git status` rewrites the index
+    before = index.read_bytes()
+    shell_edits.changed_since(repo, 0)
+    assert index.read_bytes() == before
+    plain = {key: value for key, value in os.environ.items() if key != "GIT_OPTIONAL_LOCKS"}
+    subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], env=plain, check=True, capture_output=True)
+    assert index.read_bytes() != before  # the case is real: without the setting git takes the lock and writes
+
+
 def test_a_shell_call_without_its_stamp_records_nothing(repo, shell_log):
     shell_edits.before("s2", tool_use_id="other")
     (repo / "new.txt").write_text("x", encoding="utf-8")

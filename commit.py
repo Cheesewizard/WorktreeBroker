@@ -46,6 +46,7 @@ import tempfile
 import time
 from pathlib import Path
 
+os.environ["GIT_OPTIONAL_LOCKS"] = "0"  # as in broker_state.py: looking never takes the index lock
 LOCK_WAIT_SECONDS = 60
 RETRIES = 3
 BLOCKING_HOOKS = ("pre-commit", "prepare-commit-msg", "commit-msg")
