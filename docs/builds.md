@@ -103,6 +103,11 @@ under the builds folder, are never touched. An absolute `output` anywhere inside
 nothing would ever delete it; pass the file name alone, with a `label` to tell it apart. An absolute `output` elsewhere
 is allowed and never cleaned up.
 
+**Nearly full drive.** A build is refused while the drive it goes to has less than `builds.min_free_gb` free (default 10;
+`0` switches the check off). Builds that may go are deleted first, so the refusal only comes when that wasn't enough. It
+says how much is free. `preview_start` without `refresh` still opens a finished preview. The check happens when the build
+is queued, not when it starts.
+
 The hourly housekeeping also deletes queue result files (`<id>.result.json`, below) older than 7 days, except the one
 behind the preview `preview_start` would hand out.
 

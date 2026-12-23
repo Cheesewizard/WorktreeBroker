@@ -22,6 +22,8 @@ Worktree Broker for Unity.
   the next editor call now reconnects. A call cut off while Unity MCP is still starting no longer starts it over.
 - The idle Play mode guard is no longer held off by calls that don't use the editor (`player_*`, `build_*`,
   `commit_paths` and others): only a call that takes the editor counts as use.
+- Builds are refused with a clear message while the output drive has less than `builds.min_free_gb` (default 10) free, after
+  deleting old builds beyond `builds.keep`.
 
 ## 0.2.0 (2026-12-05)
 

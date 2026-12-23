@@ -15,6 +15,9 @@ Older ones are deleted when a new build is queued and by the hourly housekeeping
 uses, a build still queued or building, and any folder holding a file named KEEP. A folder put in a bucket by hand (any
 other name), anything else under the builds folder, and any absolute output elsewhere are never touched. An absolute
 output anywhere inside the builds folder is refused, so no build there can escape the limit.
+
+A build is refused while its drive has less than `builds.min_free_gb` (default 10, 0 = no check) free, after deleting the
+builds that may go: a build takes several GB, and a full system drive breaks far more than the build.
 """
 
 import json
@@ -31,10 +34,16 @@ from lease import locked_file
 WAIT_SECONDS = 50
 STATES = ("request", "building", "result")
 DEFAULT_KEEP = 5
+DEFAULT_MIN_FREE_GB = 10
+GB = 1024 ** 3  # as Windows shows it
 PIN = "KEEP"
 TRASH_PREFIX = ".deleting-"
 # A folder the broker made in a bucket: <build id> or <build id>-<label slug>. Only these are ever pruned.
 BUILD_FOLDER = re.compile(r"(\d{8}-\d{6})-[0-9a-f]{6}(?:-[A-Za-z0-9-]+)?")
+
+
+class LowDiskSpace(RuntimeError):
+    pass
 
 
 def folder():
@@ -63,6 +72,24 @@ def players_folder():
 
 def keep_count():
     return max(1, int(_settings().get("keep", DEFAULT_KEEP)))
+
+
+def _check_space(output):
+    """Raises LowDiskSpace when the drive `output` goes to is too full for another build."""
+    needed = float(_settings().get("min_free_gb", DEFAULT_MIN_FREE_GB))
+    place = Path(output).resolve()
+    while not place.exists() and place != place.parent:
+        place = place.parent
+    try:
+        free = shutil.disk_usage(place).free / GB
+    except OSError:
+        return  # no such drive: the build itself will say so
+    if free < needed:
+        raise LowDiskSpace(
+            f"Build not queued: {place.anchor} has {free:.1f} GB free, and builds need at least {needed:g} GB there "
+            "(project.json builds.min_free_gb). Builds beyond builds.keep were already deleted. Tell the user the drive is "
+            "almost full, and don't delete anything to get around this. preview_start without refresh still opens the "
+            "newest finished preview, if there is one.")
 
 
 def _new_id():
@@ -110,6 +137,13 @@ def request(output, development=False, target=None, requested_by=None, label=Non
     library = broker_state.REPOSITORY / "Library"
     if output_path.resolve().is_relative_to(library.resolve()):
         raise ValueError(f"Unity refuses player builds inside {library}. Pass the file name alone instead.")
+    try:
+        _check_space(output_path)
+    except LowDiskSpace:
+        if not prune_now:
+            raise
+        _prune_quietly()
+        _check_space(output_path)
     directory = folder()
     directory.mkdir(parents=True, exist_ok=True)
     body = {"id": build_id, "output": str(output_path), "development": bool(development),
@@ -325,6 +359,14 @@ def prune_results(max_age, now=None):
 
 def preview(requested_by, refresh=False):
     """Use the last successful preview, or share one pending build across sessions."""
+    try:
+        return _preview(requested_by, refresh)
+    except LowDiskSpace:
+        _prune_quietly()  # outside the queue lock, see _preview
+        return _preview(requested_by, refresh)
+
+
+def _preview(requested_by, refresh):
     config = broker_state.PROJECT.get("preview", {})
     executable = config.get("executable")
     if not executable or Path(executable).name != executable:
