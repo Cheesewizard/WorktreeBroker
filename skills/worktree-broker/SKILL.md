@@ -49,7 +49,8 @@ last commit, and a whole-file commit would take that chat's unfinished work. Res
 1. `git diff -- <file>` and find your hunks. If yours and theirs share one hunk, `git diff -U1` (or `-U0`) splits them
    finer.
 2. Write only your hunks to a patch file in your scratch folder (keep the `diff --git`/`---`/`+++` header, delete the
-   other hunks whole).
+   other hunks whole). If their lines sit right next to yours in one hunk, delete just their `+` lines, and change the
+   `-` of a line they removed to a space. The hunk headers are corrected for you.
 3. Commit with `--patch <file>` (`commit_paths`: `patch`, `paths: []`), plus any other whole files of yours in `paths`.
    The result's `left_uncommitted` lists files where the other chat's lines stay on disk for it. Zero-context
    (`-U0`) patches apply. A patch commit doesn't clear the other chat's claim: its lines stay protected afterwards.

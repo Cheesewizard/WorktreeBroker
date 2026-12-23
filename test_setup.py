@@ -308,6 +308,33 @@ def test_a_zero_context_patch_applies(repo, tmp_path):
     assert "THEIR entry" in log.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("context", ["-U3", "-U0"])
+def test_single_lines_can_be_taken_out_of_a_patch(repo, tmp_path, context):
+    log, other = repo / "LOG.md", repo / "OTHER.md"
+    log.write_text("".join(f"- filler {number}\n" for number in range(20)), encoding="utf-8")
+    other.write_text("one\n", encoding="utf-8")
+    git(repo, "add", "LOG.md", "OTHER.md")
+    git(repo, "commit", "-q", "-m", "log")
+    both = (log.read_text(encoding="utf-8").replace("- filler 3\n", "- filler 3\n- MY entry\n- THEIR entry\n")
+            .replace("- filler 12\n", "- THEIR 12\n").replace("- filler 18\n", "- filler 18\n- MY end\n"))
+    log.write_text(both, encoding="utf-8")
+    other.write_text("one\nTHEIR two\n", encoding="utf-8")
+    full = subprocess.run(["git", "-C", str(repo), "diff", context], capture_output=True, text=True, check=True).stdout
+    # Their added lines go, their replaced line becomes context; the hunk headers are left as git wrote them.
+    mine = "".join(line for line in full.splitlines(keepends=True) if not line.startswith("+") or "THEIR" not in line)
+    mine = mine.replace("\n-- filler 12\n", "\n - filler 12\n")
+    patch = tmp_path / "mine.patch"
+    patch.write_text(mine, encoding="utf-8")
+    result = commit.commit(repo, [], "my lines", patch=patch, me=ME)
+    assert result["files"] == ["M\tLOG.md"]  # OTHER.md had nothing of mine left in it
+    assert [line for line in git(repo, "show", "--format=", "-U0", "HEAD").splitlines()
+            if line[0] in "+-" and line[:3] not in ("+++", "---")] == ["+- MY entry", "+- MY end"]
+    assert log.read_text(encoding="utf-8") == both  # their lines stay on disk, uncommitted
+    patch.write_text(mine.replace("+- MY entry\n", "").replace("+- MY end\n", ""), encoding="utf-8")
+    with pytest.raises(ValueError, match="no changes in the patch"):
+        commit.commit(repo, [], "nothing", patch=patch, me=ME)
+
+
 def test_a_patch_commit_keeps_the_other_chats_lines_protected(repo, tmp_path, monkeypatch):
     log = _shared_file(repo)
     monkeypatch.setattr(edit_owners, "PATCH_COMMITS", tmp_path / "patch-commits.jsonl")

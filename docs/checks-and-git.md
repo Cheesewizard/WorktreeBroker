@@ -136,7 +136,8 @@ that another chat edited after the file's last commit, naming the chat (`edit_ow
   recomputed from the hunks kept (deleting hunks leaves later numbers stale, and git places a zero-context addition
   by that number), so `git diff -U0` patches apply in the right place too. The working tree keeps
   the other chat's lines, uncommitted, for it; the result's `left_uncommitted` lists those files. Make the patch with
-  `git diff -- <file>` and delete the hunks that aren't yours. A patch commit is recorded in
+  `git diff -- <file>` and delete the hunks that aren't yours. When their lines share a hunk with yours, delete just their
+  `+` lines, and turn a `-` line of theirs into a context line by changing the `-` to a space. A patch commit is recorded in
   `.sessions/patch-commits.jsonl` (hash, files, committing chat), and it clears only the committing chat's own edits to
   those files: the other chat's leftover lines stay protected, so a later whole-file commit of that file is still
   refused until they are committed.

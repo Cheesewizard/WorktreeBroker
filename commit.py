@@ -20,7 +20,8 @@ that another chat's shell command may have changed when its edits could not be r
 
 --patch <file> commits exactly the hunks in a patch (`git diff` output, paths relative to the repository), applied to
 the private index with `git apply --cached`; the working tree keeps everything, so the other chat's lines stay
-uncommitted for it. Make one with `git diff -- <file> > mine.patch` and delete the hunks that aren't yours; zero-context
+uncommitted for it. Make one with `git diff -- <file> > mine.patch` and delete the hunks that aren't yours, or just the
+`+` lines when they share a hunk with yours (a `-` line to leave out becomes a context line: `-` to a space); zero-context
 patches (`git diff -U0`) apply too (`--unidiff-zero`; every hunk header is recounted and renumbered from the hunks
 kept, see _renumber). A patch commit is recorded (edit_owners.record_patch_commit) so it
 clears only this chat's edits to those files: the other chat's leftover lines stay protected from a later whole-file
@@ -292,7 +293,8 @@ def _repair_index(root):
 
 def _patch_paths(root, patch):
     """Repository-relative paths a patch touches (git apply --numstat)."""
-    out = _out(root, "apply", "--numstat", "-z", str(patch))
+    with tempfile.TemporaryDirectory() as tmp:
+        out = _out(root, "apply", "--numstat", "-z", str(_recounted(patch, tmp)))
     return [field.split("\t")[-1] for field in out.split("\0") if "\t" in field]
 
 
@@ -334,6 +336,9 @@ def _renumber(text):
         kinds = [b.rstrip("\r\n")[:1] or " " for b in body]
         old_count = sum(1 for kind in kinds if kind in " -")
         new_count = sum(1 for kind in kinds if kind in " +")
+        if not {"-", "+"} & set(kinds):
+            index = end  # every change in it was taken out: git refuses a hunk that changes nothing
+            continue
         old_start = int(match.group(1))
         if old_count == 0:
             new_start = old_start + 1 + offset
@@ -347,6 +352,30 @@ def _renumber(text):
         offset += new_count - old_count
         index = end
     return "".join(out)
+
+
+def _recounted(patch, folder):
+    """A copy of the patch in `folder` with right hunk headers (_renumber). Git calls a hand-edited patch corrupt when
+    the counts don't match, whatever it is asked to do with it, so every git call gets this copy."""
+    text = _without_empty_files(_renumber(Path(patch).read_bytes().decode("utf-8", errors="surrogateescape")))
+    if not text.strip():
+        raise ValueError(f"There are no changes in the patch {patch}.")
+    copy = Path(folder) / "renumbered.patch"
+    copy.write_bytes(text.encode("utf-8", errors="surrogateescape"))
+    return copy
+
+
+def _without_empty_files(text):
+    """The patch without files whose hunks were all taken out: git refuses a `---`/`+++` header with nothing under it.
+    A file with something else to say (renamed, new, mode changed) stays."""
+    sections = [[]]
+    for line in text.splitlines(keepends=True):
+        if line.startswith("diff ") and sections[-1]:
+            sections.append([])
+        sections[-1].append(line)
+    plain = ("diff ", "index ", "--- ", "+++ ")
+    return "".join("".join(section) for section in sections
+                   if not all(line.startswith(plain) or not line.strip() for line in section))
 
 
 def _build(root, head, paths, message, untrack=(), patch=None):
@@ -366,11 +395,8 @@ def _build(root, head, paths, message, untrack=(), patch=None):
         if paths:
             _git(root, "add", "-A", *PATHS_ON_STDIN, env=env, input="\0".join(paths))
         if patch:
-            renumbered = Path(tmp) / "renumbered.patch"
-            renumbered.write_bytes(_renumber(Path(patch).read_bytes().decode("utf-8", errors="surrogateescape"))
-                                   .encode("utf-8", errors="surrogateescape"))
-            applied = _git(root, "apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", str(renumbered),
-                           env=env, check=False)
+            applied = _git(root, "apply", "--cached", "--unidiff-zero", "--whitespace=nowarn",
+                           str(_recounted(patch, tmp)), env=env, check=False)
             if applied.returncode != 0:
                 raise RuntimeError("The patch does not apply to HEAD (it must be `git diff` output against the last "
                                    f"commit, paths relative to the repository): {applied.stderr.strip()[:400]}")
