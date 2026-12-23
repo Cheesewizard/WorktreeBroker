@@ -12,7 +12,7 @@ and deletes the rest:
 | published snapshots (`.sync/published/*` and their `refs/worktree-broker/snapshots/<id>`) | last 14 days |
 | player runs (`.runs/<route>/<run id>/`) | last 7 days, and any still running |
 | session files (`.sessions/*.json`) | everything but Closed ones older than a day and any untouched for 7 days |
-| player builds (`Builds/Previews/*`, `Builds/Players/*`) | newest `builds.keep` (default 5) per folder, see builds.py |
+| player builds (`Builds/Previews/*`, `Builds/Players/*`) | newest `builds.keep` (default 5) across both, see builds.py |
 | build queue results (`<main>/Library/WorktreeBroker/builds/*.result.json`) | last 7 days, and the current preview's |
 | turn-end marks (`.runs/turns/<broker pid>.json`) | while that broker process is alive |
 | launch locks (`.runs/players/launch-*.lock`) | while a start holds one, and for an hour after |

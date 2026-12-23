@@ -2,6 +2,12 @@
 
 Worktree Broker for Unity.
 
+## Unreleased
+
+- `builds.keep` (default 5) is now one limit across `Builds/Previews` and `Builds/Players`, not five in each, and an
+  absolute build output anywhere inside the builds folder is refused. Builds sent to other folders there were never
+  deleted and filled the disk.
+
 ## 0.2.0 (2026-12-05)
 
 - The Unity package id is now `com.philipigo.worktreebroker` (was `com.worktreebroker.unity`). Rename the key in your

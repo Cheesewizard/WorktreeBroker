@@ -74,6 +74,22 @@ def test_prune_keeps_newest_pinned_and_busy(queue, monkeypatch):
     assert left == sorted([*ids[-2:], "20261101-000000-aaaaaa", "20261101-000000-bbbbbb", "notes.txt"])
 
 
+def test_the_limit_is_shared_by_previews_and_players(queue, monkeypatch):
+    monkeypatch.setattr(builds.broker_state, "PROJECT", {"builds": {"keep": 3}})
+    monkeypatch.setattr(builds, "_busy_folders", set)
+    for day in (2, 4, 6):
+        _fake_build(builds.previews_folder(), f"202611{day:02}-120000-abcdef")
+        _fake_build(builds.players_folder(), f"202611{day + 1:02}-120000-abcdef")
+    report = builds.prune()
+    assert sorted(report["previews"]) == ["20261102-120000-abcdef", "20261104-120000-abcdef"]
+    assert report["players"] == ["20261103-120000-abcdef"]
+
+
+def test_an_absolute_output_elsewhere_in_the_builds_folder_is_refused(queue):
+    with pytest.raises(ValueError, match="build limit"):
+        builds.request(str(builds.root() / "Release-1" / "Windows" / "Game.exe"))
+
+
 def test_prune_leaves_folders_the_broker_did_not_make(queue, monkeypatch):
     monkeypatch.setattr(builds.broker_state, "PROJECT", {"builds": {"keep": 1}})
     monkeypatch.setattr(builds, "_busy_folders", lambda: set())
@@ -83,8 +99,8 @@ def test_prune_leaves_folders_the_broker_did_not_make(queue, monkeypatch):
     by_hand = [_fake_build(builds.players_folder(), name) for name in ("my-experiment", "0123456789abcdef")]
     by_hand.append(_fake_build(builds.previews_folder(), "release-candidate"))
     report = builds.prune()
-    assert report == {"previews": [], "players": [labelled.name]}
-    assert old.is_dir() and newest.is_dir() and not labelled.exists()
+    assert report == {"previews": [old.name], "players": [labelled.name]}
+    assert newest.is_dir() and not old.exists() and not labelled.exists()
     assert all(folder.is_dir() for folder in by_hand)
 
 
@@ -92,7 +108,7 @@ def test_an_absolute_output_inside_a_managed_bucket_is_refused(queue):
     for bucket in (builds.players_folder(), builds.previews_folder()):
         with pytest.raises(ValueError, match="file name alone"):
             builds.request(str(bucket / "20261101-000000-aaaaaa" / "Game.exe"))
-    assert builds.request(str(builds.root() / "Experiments" / "Game.exe"))  # elsewhere under Builds is fine
+    assert builds.request(str(builds.root().parent / "Experiments" / "Game.exe"))  # outside Builds is fine
 
 
 def test_preview_prunes_after_releasing_the_queue_lock(queue, monkeypatch):

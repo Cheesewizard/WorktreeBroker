@@ -24,7 +24,7 @@ These tools are on every route (main editor, source and player).
 
 | Tool | Arguments | What it does |
 | --- | --- | --- |
-| `build_player` | `output` (the player's file name alone, for example `MyGame.exe`, which builds into `Builds/Players/<build id>[-label]/`; or an absolute path outside `Builds/Players` and `Builds/Previews`, which is never cleaned up), `label` (optional folder suffix), `development` (bool, default false), `target` (optional Unity `BuildTarget` name, for example `StandaloneWindows64`) | Queues a build. Waits up to 50 s, then returns the `build_id` and the current state. |
+| `build_player` | `output` (the player's file name alone, for example `MyGame.exe`, which builds into `Builds/Players/<build id>[-label]/`; or an absolute path outside `Builds`, which is never cleaned up), `label` (optional folder suffix), `development` (bool, default false), `target` (optional Unity `BuildTarget` name, for example `StandaloneWindows64`) | Queues a build. Waits up to 50 s, then returns the `build_id` and the current state. |
 | `build_status` | `build_id` | Waits up to 50 s for the build and returns its state. Call it again to keep waiting. |
 | `build_list` | none | Lists the ten most recent builds and their states. |
 | `build_withdraw` | `build_id` | Removes a request that hasn't started yet. |
@@ -88,7 +88,7 @@ build id, so they sort by time and match `build_status`:
 | `Previews/<build id>/` | `preview_start`'s cached development players. |
 | `Players/<build id>[-label]/` | `build_player` requests whose `output` is a file name alone. |
 
-Each keeps the newest `builds.keep` of the folders the broker made (default 5). Only folders named by a build id
+Together they keep the newest `builds.keep` of the folders the broker made (default 5 in all, not 5 each). Only folders named by a build id
 (`<build id>` or `<build id>-<label>`) count; the rest of the broker's folders are deleted whenever a build is queued and by the hourly
 housekeeping, except:
 
@@ -98,10 +98,10 @@ housekeeping, except:
   deleted, which Windows refuses while a file in it is open);
 - any folder with a file named `KEEP` in it. Pinned folders don't count toward the limit.
 
-A folder you put in `Previews/` or `Players/` by hand (any name that isn't a build id), an absolute `output` outside
-those two folders, and anything else under the builds folder are never touched. An absolute `output` inside `Previews/`
-or `Players/` is refused, because its folder couldn't be told apart from the broker's own; pass the file name alone to
-build there.
+A folder you put in `Previews/` or `Players/` by hand (any name that isn't a build id), and anything else you put
+under the builds folder, are never touched. An absolute `output` anywhere inside the builds folder is refused, because
+nothing would ever delete it; pass the file name alone, with a `label` to tell it apart. An absolute `output` elsewhere
+is allowed and never cleaned up.
 
 The hourly housekeeping also deletes queue result files (`<id>.result.json`, below) older than 7 days, except the one
 behind the preview `preview_start` would hand out.

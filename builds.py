@@ -10,11 +10,11 @@ Where builds go (docs/builds.md, "Where builds go"): under the builds folder (pr
     Previews/<build id>/            preview_start's cached development players
     Players/<build id>[-label]/     build_player requests that pass only a file name
 
-Each bucket keeps the newest `builds.keep` (default 5) of the folders the broker made (named by a build id, BUILD_FOLDER).
+The two together keep the newest `builds.keep` (default 5) folders the broker made (named by a build id, BUILD_FOLDER).
 Older ones are deleted when a new build is queued and by the hourly housekeeping, except a folder that a running process
 uses, a build still queued or building, and any folder holding a file named KEEP. A folder put in a bucket by hand (any
 other name), anything else under the builds folder, and any absolute output elsewhere are never touched. An absolute
-output inside a bucket is refused, since its folder could not be told apart from the broker's own.
+output anywhere inside the builds folder is refused, so no build there can escape the limit.
 """
 
 import json
@@ -82,9 +82,8 @@ def _slug(label):
     return slug
 
 
-def _in_bucket(path):
-    resolved = Path(path).resolve()
-    return any(resolved.is_relative_to(bucket.resolve()) for bucket in (players_folder(), previews_folder()))
+def _in_builds_folder(path):
+    return Path(path).resolve().is_relative_to(root().resolve())
 
 
 def request(output, development=False, target=None, requested_by=None, label=None, build_id=None, prune_now=True,
@@ -92,7 +91,7 @@ def request(output, development=False, target=None, requested_by=None, label=Non
     """Queue a build. Returns the build id.
 
     output: just the player's file name (for Windows the .exe, e.g. MyGame.exe), which places it in
-    Players/<build id>[-label]/ where old builds are pruned; or an absolute path outside the managed buckets, which is
+    Players/<build id>[-label]/ where old builds are pruned; or an absolute path outside the builds folder, which is
     left alone. prune_now=False leaves pruning to the caller (preview() prunes after releasing its queue lock).
     _managed: preview() placing its own build in Previews/<build id>/.
     """
@@ -105,12 +104,12 @@ def request(output, development=False, target=None, requested_by=None, label=Non
         output_path = players_folder() / (build_id + (f"-{_slug(label)}" if label else "")) / output_path.name
     elif label:
         raise ValueError("label only names the folder for a bare file name output; an absolute output names its own")
-    elif not _managed and _in_bucket(output_path):
-        raise ValueError(f"An absolute output inside {players_folder()} or {previews_folder()} would be pruned like the "
-                         "broker's own builds. Pass the file name alone to build there, or an absolute path elsewhere.")
+    elif not _managed and _in_builds_folder(output_path):
+        raise ValueError(f"An absolute output inside {root()} would escape its build limit. Pass the file name alone "
+                         "(with a label to tell it apart) to build into Players, or an absolute path elsewhere.")
     library = broker_state.REPOSITORY / "Library"
     if output_path.resolve().is_relative_to(library.resolve()):
-        raise ValueError(f"Unity refuses player builds inside {library}. Use an output under Builds instead.")
+        raise ValueError(f"Unity refuses player builds inside {library}. Pass the file name alone instead.")
     directory = folder()
     directory.mkdir(parents=True, exist_ok=True)
     body = {"id": build_id, "output": str(output_path), "development": bool(development),
@@ -275,34 +274,33 @@ def _busy_folders():
 
 
 def prune(keep=None):
-    """Delete all but the newest `keep` broker-made build folders in each managed bucket. Folders not named like a build
+    """Delete all but the newest `keep` broker-made build folders, counted across both buckets. Folders not named like a build
     (BUILD_FOLDER), e.g. ones a user put there by hand, are left alone. Returns {bucket: [folders removed]}."""
     keep = keep_count() if keep is None else keep
     busy = _busy_folders()
-    report = {}
+    report = {"previews": [], "players": []}
+    builds = []
     for bucket, parent in (("previews", previews_folder()), ("players", players_folder())):
-        builds, removed = [], []
         for child in parent.iterdir() if parent.is_dir() else ():
             if not child.is_dir():
                 continue
             if child.name.startswith(TRASH_PREFIX):
                 shutil.rmtree(child, ignore_errors=True)  # left over from an interrupted delete
             elif BUILD_FOLDER.fullmatch(child.name) and not (child / PIN).exists():
-                builds.append(child)
-        builds.sort(key=_built_at, reverse=True)
-        for build in builds[keep:]:
-            if _key(build) in busy:
-                continue
-            # Rename first: Windows refuses to rename a folder while a file in it is open, so a player the process scan
-            # missed keeps its build intact instead of losing half its files to rmtree.
-            trash = build.with_name(TRASH_PREFIX + build.name)
-            try:
-                os.rename(build, trash)
-            except OSError:
-                continue
-            shutil.rmtree(trash, ignore_errors=True)
-            removed.append(build.name)
-        report[bucket] = removed
+                builds.append((bucket, child))
+    builds.sort(key=lambda entry: _built_at(entry[1]), reverse=True)
+    for bucket, build in builds[keep:]:
+        if _key(build) in busy:
+            continue
+        # Rename first: Windows refuses to rename a folder while a file in it is open, so a player the process scan
+        # missed keeps its build intact instead of losing half its files to rmtree.
+        trash = build.with_name(TRASH_PREFIX + build.name)
+        try:
+            os.rename(build, trash)
+        except OSError:
+            continue
+        shutil.rmtree(trash, ignore_errors=True)
+        report[bucket].append(build.name)
     return report
 
 
@@ -382,7 +380,7 @@ SCHEMA = {"type": "object", "properties": {
     "output": {"type": "string", "description": "The player's file name alone (for Windows the .exe, e.g. "
                                                 "MyGame.exe): it builds into Builds/Players/<build id>[-label]/, "
                                                 "where only the newest few builds are kept. Or an absolute path outside "
-                                                "Builds/Players and Builds/Previews, which is never cleaned up."},
+                                                "the Builds folder, which is never cleaned up."},
     "label": {"type": "string", "description": "Optional short name appended to the folder, e.g. voice-timing."},
     "development": {"type": "boolean", "description": "Development build (needed to drive it with player_* tools)."},
     "target": {"type": "string", "description": "Unity BuildTarget name, e.g. StandaloneWindows64. Default: the "
