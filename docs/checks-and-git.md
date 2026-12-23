@@ -91,8 +91,13 @@ outside the repository and git pathspec magic (`:...`), so one call can't sweep 
 ```
 python tools/WorktreeBroker/commit.py -m "Subject" -- path/one path/two
 python tools/WorktreeBroker/commit.py -F message.txt --dry-run -- path
+python tools/WorktreeBroker/commit.py -F message.txt --paths-from paths.txt
 python tools/WorktreeBroker/commit.py -m "Stop tracking local config" --untrack routes.json -- .gitignore
 ```
+
+`--paths-from <file>` reads the paths from a file, one per line in UTF-8 (`-`: stdin), for lists longer than the roughly
+32,000 characters Windows allows on a command line. `commit_paths` has no such limit. The tool itself hands git long lists
+over stdin or in batches, which needs git 2.26 or later.
 
 `--untrack <path>` (repeatable; `commit_paths`: `untrack`) stops tracking a file but keeps it on disk, like `git rm --cached`,
 inside the same private-index commit, so nothing is staged in the shared index first. It is the only way to stop tracking a file that is still on disk.

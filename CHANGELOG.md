@@ -16,6 +16,8 @@ Worktree Broker for Unity.
 - Fixed shell commands' edits getting lost when the hook ran into its 10 s limit: its steps share an 8 s budget, all
   files are logged in one write, and before the log is trimmed. If that still isn't enough, the commit guard now warns
   which files such a command may have changed (`unknown_edits`).
+- Large commits: naming hundreds of files no longer takes minutes, or fails with `WinError 206` (command line too long).
+  `commit.py --paths-from <file>` reads the paths from a file. Needs git 2.26 or later.
 
 ## 0.2.0 (2026-12-05)
 

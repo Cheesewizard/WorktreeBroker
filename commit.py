@@ -39,9 +39,13 @@ Failed refreshes: the committed paths and their old index entries are written to
 dir before HEAD moves and cleared after the refresh, so a refresh that failed (index.lock held) or never ran (process
 killed) is redone at the start of the next commit. Paths whose index entry changed since are left alone.
 
+Many paths: Windows allows about 32,000 characters on a command line, so paths go to git over stdin where it takes them
+(add, rm, reset: git 2.26 or later) and in batches where it doesn't. A caller with a long list has --paths-from.
+
 CLI: python tools/WorktreeBroker/commit.py -m "message" [-C <checkout>] [--dry-run] [--untrack <path>]
-     [--patch <file>] [--include-others] -- <path> ...
-     (-F <file> reads the message from a file; "-" reads it from stdin). --untrack (repeatable) stops tracking a path
+     [--patch <file>] [--include-others] [--paths-from <file>] -- <path> ...
+     (-F <file> reads the message from a file; "-" reads it from stdin). --paths-from reads
+     more paths, one per line ("-": stdin). --untrack (repeatable) stops tracking a path
      but keeps it on disk, like `git rm --cached`, in the same private-index commit, so nothing is staged in the shared
      index first.
 """
@@ -60,6 +64,8 @@ os.environ["GIT_OPTIONAL_LOCKS"] = "0"  # as in broker_state.py: looking never t
 LOCK_WAIT_SECONDS = 60
 RETRIES = 3
 BLOCKING_HOOKS = ("pre-commit", "prepare-commit-msg", "commit-msg")
+PATHS_ON_STDIN = ("--pathspec-from-file=-", "--pathspec-file-nul")
+BATCH_CHARACTERS = 20_000  # of paths per git command line; Windows allows 32,767 for the whole of it
 STAGED_DELETION_CHOICES = ("keep", "refuse")
 
 
@@ -117,8 +123,36 @@ def _check_hooks(root):
                            "Use git commit -- <paths> instead.")
 
 
+def _batches(paths):
+    """`paths` in lists short enough for a command line."""
+    batch, size = [], 0
+    for path in paths:
+        if batch and size + len(path) > BATCH_CHARACTERS:
+            yield batch
+            batch, size = [], 0
+        batch.append(path)
+        size += len(path) + 3  # a space and quotes
+    if batch:
+        yield batch
+
+
+def _folders(names):
+    """Every folder above the posix paths `names`."""
+    found = set()
+    for name in names:
+        while (cut := name.rfind("/")) > 0 and (name := name[:cut]) not in found:
+            found.add(name)
+    return found
+
+
 def _changed(root, paths):
     """Paths among `paths` that differ from HEAD in the working tree (incl. new and deleted files)."""
+    batches = list(_batches(paths))
+    if len(batches) > 1:  # one look at everything beats a scan of the working tree per batch
+        named = {_relative(root, p).casefold() for p in paths}
+        out = _git(root, "status", "--porcelain", "-uall", "-z", "--no-renames").stdout
+        return [entry[3:] for entry in out.split("\0") if len(entry) > 3
+                and (entry[3:].casefold() in named or not named.isdisjoint(_folders([entry[3:].casefold()])))]
     out = _git(root, "status", "--porcelain", "-uall", "-z", "--", *paths).stdout
     found, skip = [], False
     for entry in out.split("\0"):
@@ -145,21 +179,24 @@ def _match_case(root, paths):
 
     spellings = edit_owners.tracked_spellings(root)
     exact = set(spellings.values())
+    tracked_folders = _folders(exact)
+    folder_spellings = {}
+    for folder in tracked_folders:
+        folder_spellings.setdefault(folder.casefold(), set()).add(folder)
     resolved, changes = [], {}
     for path in paths:
         relative = _relative(root, path)
-        if relative in exact or any(name.startswith(relative + "/") for name in exact):
+        if relative in exact or relative in tracked_folders:
             resolved.append(path)
             continue
         if relative.casefold() in spellings:
             tracked = spellings[relative.casefold()]
         else:
-            prefix = relative.casefold() + "/"
-            folders = {name[:len(relative)] for key, name in spellings.items() if key.startswith(prefix)}
+            folders = folder_spellings.get(relative.casefold(), set())
             if len(folders) > 1:
                 raise ValueError(f"{path!r} matches tracked folders spelled differently ({', '.join(sorted(folders))}); "
                                  "name the exact spelling.")
-            tracked = folders.pop() if folders else None
+            tracked = next(iter(folders), None)
         if tracked is None:
             resolved.append(path)  # not tracked in any case: a new file
             continue
@@ -172,8 +209,8 @@ def _staged_deletions(root, paths):
     """Repository-relative paths under `paths` that the shared index has staged as deleted (git rm --cached)."""
     if not paths:
         return []
-    out = _git(root, "-c", "core.quotepath=off", "diff", "--cached", "--name-status", "-z", "--no-renames", "--",
-               *paths).stdout
+    out = "".join(_git(root, "diff", "--cached", "--name-status", "-z", "--no-renames", "--", *batch).stdout
+                  for batch in _batches(paths))
     fields = out.split("\0")
     return [fields[i + 1] for i in range(0, len(fields) - 1, 2) if fields[i] == "D"]
 
@@ -245,7 +282,7 @@ def _repair_index(root):
         for attempt in range(4 if stale else 0):
             if attempt:
                 time.sleep(0.25)
-            if _git(root, "--literal-pathspecs", "reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul", "HEAD",
+            if _git(root, "--literal-pathspecs", "reset", "-q", *PATHS_ON_STDIN, "HEAD",
                     input="\0".join(stale), check=False).returncode == 0:
                 stale = {}
                 break
@@ -317,11 +354,17 @@ def _build(root, head, paths, message, untrack=(), patch=None):
         env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
         _git(root, "read-tree", head, env=env)
         # A path gone from both the disk and HEAD has nothing to commit (git add would fail on the pathspec).
-        paths = [p for p in paths if (Path(root) / p).exists() or _out(root, "ls-files", "--", p, env=env)]
+        gone = [p for p in paths if not (Path(root) / p).exists()]
+        if gone:
+            tracked = set(_git(root, "ls-files", "-z", env=env).stdout.split("\0"))
+            tracked |= _folders(tracked)
+            nowhere = {p for p in gone if _relative(root, p) not in tracked
+                       and not (set("*?[") & set(p) and _out(root, "ls-files", "--", p, env=env))}  # a glob
+            paths = [p for p in paths if p not in nowhere]
         if not paths and not untrack and not patch:
             return None, ""
         if paths:
-            _git(root, "add", "-A", "--", *paths, env=env)
+            _git(root, "add", "-A", *PATHS_ON_STDIN, env=env, input="\0".join(paths))
         if patch:
             renumbered = Path(tmp) / "renumbered.patch"
             renumbered.write_bytes(_renumber(Path(patch).read_bytes().decode("utf-8", errors="surrogateescape"))
@@ -332,7 +375,7 @@ def _build(root, head, paths, message, untrack=(), patch=None):
                 raise RuntimeError("The patch does not apply to HEAD (it must be `git diff` output against the last "
                                    f"commit, paths relative to the repository): {applied.stderr.strip()[:400]}")
         if untrack:
-            _git(root, "rm", "-q", "--cached", "--ignore-unmatch", "--", *untrack, env=env)
+            _git(root, "rm", "-q", "--cached", "--ignore-unmatch", *PATHS_ON_STDIN, env=env, input="\0".join(untrack))
         tree = _out(root, "write-tree", env=env)
         files = _out(root, "diff-index", "--cached", "--name-status", "--no-renames", head, env=env)
     if tree == _out(root, "rev-parse", f"{head}^{{tree}}"):
@@ -368,10 +411,11 @@ def commit(root, paths, message, dry_run=False, untrack=(), patch=None, include_
             raise ValueError(f"No patch file at {patch}")
     if not paths and not untrack and not patch:
         raise ValueError("Name the paths to commit; this tool never commits everything.")
+    real_root = root.resolve()
     for path in [*paths, *untrack]:
         # "." or the repository root would sweep in every other chat's unfinished work; ":(...)" is git pathspec magic.
         full = (root / path).resolve() if not Path(path).is_absolute() else Path(path).resolve()
-        if not path.strip() or path.lstrip().startswith(":") or full == root.resolve() or not full.is_relative_to(root.resolve()):
+        if not path.strip() or path.lstrip().startswith(":") or full == real_root or not full.is_relative_to(real_root):
             raise ValueError(f"Refusing to commit {path!r}: name files or folders inside the repository, not the "
                              "repository itself, a path outside it, or a git pathspec.")
     if not message.strip():
@@ -452,7 +496,8 @@ def commit(root, paths, message, dry_run=False, untrack=(), patch=None, include_
         # Refresh only the committed paths in the shared index; another chat's staged files stay staged.
         refreshed = True
         for _ in range(20):
-            if _git(root, "reset", "-q", "HEAD", "--", *paths, *untrack, *patched, check=False).returncode == 0:
+            if _git(root, "reset", "-q", *PATHS_ON_STDIN, "HEAD", input="\0".join([*paths, *untrack, *patched]),
+                    check=False).returncode == 0:
                 break
             time.sleep(0.25)  # index.lock held by another git command
         else:
@@ -494,12 +539,17 @@ def main():
     parser.add_argument("--patch", help="commit only the hunks in this patch file (git diff output)")
     parser.add_argument("--include-others", action="store_true",
                         help="commit named files even though another chat has uncommitted edits in them")
+    parser.add_argument("--paths-from", metavar="FILE",
+                        help="also commit the paths listed in this file, one per line (- for stdin)")
     parser.add_argument("paths", nargs="*")
     args = parser.parse_args()
     if args.message_file:
         message = sys.stdin.read() if args.message_file == "-" else Path(args.message_file).read_text(encoding="utf-8")
     else:
         message = args.message or ""
+    if args.paths_from:
+        listed = (sys.stdin.buffer.read() if args.paths_from == "-" else Path(args.paths_from).read_bytes())
+        args.paths += [line for line in listed.decode("utf-8-sig").splitlines() if line.strip()]
     # Paths on the command line are relative to where it was run, like git's own.
     paths = [os.path.abspath(p) for p in args.paths]
     untrack = [os.path.abspath(p) for p in args.untrack]

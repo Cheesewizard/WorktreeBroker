@@ -57,6 +57,9 @@ last commit, and a whole-file commit would take that chat's unfinished work. Res
 If you find your own earlier work already inside another chat's commit (it committed a shared file whole), nothing is
 lost: tell the user which commit holds it, and commit only what is left.
 
+Hundreds of files: use `commit_paths`, or list them one per line in a file and pass `--paths-from <file>`. A command
+line that long fails on Windows.
+
 `ambiguous_edits` in a successful result means another chat's shell command changed that file while one of yours did
 too, so the guard couldn't tell whose change it is and let it through: check the file's diff and tell the user if lines
 that aren't yours went in.

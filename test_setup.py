@@ -601,6 +601,64 @@ def test_commit_paths_passes_untrack_on():
     assert "untrack" in broker.commit_tools()[0].inputSchema["properties"]
     assert inspect.getsource(broker).count('arguments.get("untrack", ())') == 2
 
+
+# --- Large commits (commit.py, edit_owners.py) ------------------------------------------------------------------------
+
+def test_more_paths_than_a_command_line_holds(repo, tmp_path, monkeypatch, capsys):
+    names = [f"Assets/Set{number % 9}/{'long' * 12} {number}.txt" for number in range(700)]
+    assert sum(map(len, names)) > 32_767
+    for number in range(9):
+        (repo / "Assets" / f"Set{number}").mkdir()
+    for name in names:
+        (repo / name).write_text("1", encoding="utf-8")
+    listed = tmp_path / "paths.txt"
+    listed.write_text("\n".join(names), encoding="utf-8")
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(sys, "argv", ["commit.py", "-m", "add", "--paths-from", str(listed)])
+    commit.main()
+    assert len(json.loads(capsys.readouterr().out)["files"]) == 700
+    for name in names[:300]:
+        (repo / name).unlink()
+    (repo / names[-1]).write_text("2", encoding="utf-8")
+    calls, real = [], commit._git
+    monkeypatch.setattr(commit, "_git", lambda *args, **kwargs: calls.append(args[1:3]) or real(*args, **kwargs))
+    result = commit.commit(repo, [*names, "Assets/never-existed.txt"], "change", me=ME)
+    assert sorted({line[0] for line in result["files"]}) == ["D", "M"] and len(result["files"]) == 301
+    assert "still_changed" not in result and "warning" not in result
+    assert len(calls) < 40, calls  # not one git run per path
+    result = commit.commit(repo, [], "drop", untrack=names[300:], me=ME)
+    assert len(result["files"]) == 400 and (repo / names[-1]).is_file()
+    git(repo, "reset", "-q")
+    assert len(commit._changed(repo, names[300:] * 2)) == 400  # the look at everything, for more than one batch
+
+
+@pytest.mark.parametrize("file_logs", [0, 25])
+def test_one_log_for_many_files_finds_the_same_edits(repo, monkeypatch, file_logs):
+    monkeypatch.setattr(edit_owners, "FILE_LOGS", file_logs)
+    for name in ("cleared", "patched", "open"):
+        (repo / "Assets" / f"{name}.txt").write_text("x", encoding="utf-8")
+    now = _time.time()
+    monkeypatch.setenv("GIT_COMMITTER_DATE", f"{int(now) + 10} +0000")
+    git(repo, "add", "Assets/cleared.txt")
+    git(repo, "commit", "-q", "-m", "whole file")
+    git(repo, "add", "Assets/patched.txt")
+    git(repo, "commit", "-q", "-m", "a patch")
+    patches = {git(repo, "rev-parse", "HEAD"): {"files": {"assets/patched.txt"}, "chat": ME}}
+    rows = [{"time": now, "file": str(repo / "Assets" / f"{name}.txt"), "chat": THEM}
+            for name in ("cleared", "patched", "open")]
+    found = edit_owners.foreign_edits(repo, ["Assets"], ME, edits=rows, patches=patches)
+    assert [item["file"] for item in found] == ["Assets/open.txt", "Assets/patched.txt"]
+
+
+def test_the_guard_stays_fast_with_many_paths_and_a_long_log(repo):
+    paths = [f"Assets/Mine/{number}.txt" for number in range(300)]
+    rows = [{"time": 1.0, "file": str(repo / "Assets" / "Theirs" / f"{number}.txt"), "chat": THEM}
+            for number in range(5000)]
+    started = _time.perf_counter()
+    assert edit_owners.foreign_edits(repo, paths, ME, edits=rows, patches={}) == []
+    assert _time.perf_counter() - started < 20  # comparing every pair took over 100 s
+
+
 # --- install.py claude-hooks keeps other hooks ------------------------------------------------------------------------
 
 def test_claude_hooks_replace_only_this_brokers_and_stale_items(tmp_path, monkeypatch):

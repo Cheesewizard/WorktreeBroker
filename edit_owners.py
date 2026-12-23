@@ -21,6 +21,7 @@ other programs' edits aren't recorded; a commit run from a plain terminal (no ch
 """
 
 import json
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -29,6 +30,7 @@ HERE = Path(__file__).resolve().parent
 PATCH_COMMITS = HERE / ".sessions" / "patch-commits.jsonl"
 UNKNOWN_SECONDS = 24 * 3600  # how long a command whose edits are unknown is warned about
 LOG_DEPTH = 200  # commits per file searched for the one that cleared an edit
+FILE_LOGS = 25  # more files than this: one `git log` over the whole time span instead of one per file
 
 
 def chat_identity(chain=None):
@@ -111,6 +113,50 @@ def _commit_history(root, relative):
     return history
 
 
+def _commits_since(root, since, head="HEAD"):
+    """[(hash, commit time, [paths])] newest first for the commits up to `head` made at or after `since`."""
+    commits = []
+    for line in _git_lines(root, "-c", "core.quotepath=off", "log", "--cc", f"--since=@{int(since)}",
+                           "--format=%x01%H %ct", "--name-only", head):
+        if line.startswith("\x01"):
+            commit, _, stamp = line[1:].partition(" ")
+            commits.append((commit, float(stamp or 0), []))
+        elif line and commits:
+            commits[-1][2].append(line)
+    return commits
+
+
+def _commit_histories(root, oldest_edits):
+    """{relative: [(hash, commit time)] newest first} for {relative: time of its oldest edit in question}. Commits
+    older than that edit can't have cleared it, so with many files one log over the time span answers for all."""
+    if len(oldest_edits) <= FILE_LOGS:
+        return {relative: _commit_history(root, relative) for relative in oldest_edits}
+    histories = {relative.casefold(): [] for relative in oldest_edits}
+    for commit, stamp, files in _commits_since(root, min(oldest_edits.values())):
+        for file in files:
+            if file.casefold() in histories:
+                histories[file.casefold()].append((commit, stamp))
+    return {relative: histories[relative.casefold()] for relative in oldest_edits}
+
+
+def _covers(targets):
+    """A test whether a path (os.path.normcase) is one of `targets` or inside one. Each folder is looked at once, so
+    many named paths against many logged edits stay cheap."""
+    folders = {}
+
+    def inside(path):
+        if path in targets:
+            return True
+        parent = os.path.dirname(path)
+        if parent == path:
+            return False
+        if parent not in folders:
+            folders[parent] = inside(parent)
+        return folders[parent]
+
+    return inside
+
+
 def _cleared_at(history, relative, chat, patches):
     """Time of the newest commit that cleared `chat`'s edits to `relative`: any whole-file commit, or a patch commit
     made by that same chat. 0 when there is none."""
@@ -159,9 +205,9 @@ def foreign_edits(root, paths, me, edits=None, commit_time=None, patches=None):
     if not me:
         return []
     root = Path(root).resolve()
-    targets = [(root / p).resolve() if not Path(p).is_absolute() else Path(p).resolve() for p in paths]
+    covered = _covers({os.path.normcase((root / p).resolve()) for p in paths})
     patches = patch_commits() if patches is None else patches
-    histories, spellings = {}, None
+    spellings, real_folders, real_files = None, {}, {}
     rows = list(edits if edits is not None else _edits())
     parsed = []
     for row in rows:
@@ -169,10 +215,19 @@ def foreign_edits(root, paths, me, edits=None, commit_time=None, patches=None):
         if not chat:
             continue  # older records have no chat: unknown, not foreign
         try:
-            file = Path(row["file"]).resolve()
+            # Resolving asks the disk (~0.7 ms), so it's done once per folder, and per file only for the few that match.
+            named = row["file"]
+            folder, name = os.path.split(named)
+            if folder not in real_folders:
+                real_folders[folder] = os.path.normcase(os.path.realpath(folder))
+            if not covered(os.path.join(real_folders[folder], os.path.normcase(name))):
+                continue
+            if named not in real_files:
+                real_files[named] = Path(named).resolve()
+            file = real_files[named]
         except (KeyError, OSError, TypeError, ValueError):
             continue
-        if not any(file == target or file.is_relative_to(target) for target in targets) or not file.is_relative_to(root):
+        if not file.is_relative_to(root):
             continue
         relative = file.relative_to(root).as_posix()
         if not file.exists():
@@ -181,7 +236,13 @@ def foreign_edits(root, paths, me, edits=None, commit_time=None, patches=None):
                 spellings = tracked_spellings(root)
             relative = spellings.get(relative.casefold(), relative)
         parsed.append((row, chat, relative))
-    mine = [(row, relative) for row, chat, relative in parsed if same_chat(chat, me) and row.get("via") == "shell"]
+    mine, oldest = {}, {}  # my shell edits per file; each file's oldest foreign edit
+    for row, chat, relative in parsed:
+        if not same_chat(chat, me):
+            oldest[relative] = min(oldest.get(relative, float("inf")), row.get("time", 0))
+        elif row.get("via") == "shell":
+            mine.setdefault(relative.casefold(), []).append(row)
+    histories = _commit_histories(root, oldest) if commit_time is None else {}
     found = {}
     for row, chat, relative in parsed:
         if same_chat(chat, me):
@@ -189,13 +250,11 @@ def foreign_edits(root, paths, me, edits=None, commit_time=None, patches=None):
         if commit_time is not None:
             since = commit_time(relative)
         else:
-            if relative not in histories:
-                histories[relative] = _commit_history(root, relative)
             since = _cleared_at(histories[relative], relative, chat, patches)
         if row.get("time", 0) <= since:
             continue
         ambiguous = row.get("via") == "shell" and any(
-            other_relative.casefold() == relative.casefold() and _overlaps(row, other) for other, other_relative in mine)
+            _overlaps(row, other) for other in mine.get(relative.casefold(), ()))
         key = (relative.casefold(), chat["pid"])
         previous = found.get(key)
         entry = {"file": relative, "session": row.get("session"), "source": row.get("source"), "time": row.get("time"),
@@ -235,15 +294,11 @@ def unknown_edits(root, files, me, head, rows=None):
             modified[file] = (root / file).stat().st_mtime
         except OSError:
             modified[file] = now  # deleted: nothing says when
-    patches, committed, commit, stamp = patch_commits(), {}, "", 0.0
-    oldest = min(row["time"] for row in windows.values())
-    for line in _git_lines(root, "-c", "core.quotepath=off", "log", f"--since=@{int(oldest)}", "--format=%x01%H %ct",
-                           "--name-only", head):
-        if line.startswith("\x01"):
-            commit, _, value = line[1:].partition(" ")
-            stamp = float(value or 0)
-        elif line and line.casefold() not in patches.get(commit, {}).get("files", ()):
-            committed[line.casefold()] = max(committed.get(line.casefold(), 0.0), stamp)
+    patches, committed = patch_commits(), {}
+    for commit, stamp, names in _commits_since(root, min(row["time"] for row in windows.values()), head):
+        for name in names:
+            if name.casefold() not in patches.get(commit, {}).get("files", ()):
+                committed[name.casefold()] = max(committed.get(name.casefold(), 0.0), stamp)
     warnings = []
     for row in sorted(windows.values(), key=lambda item: item["time"]):
         maybe = [file for file in files
