@@ -32,6 +32,7 @@ the user what the broker said.
 | "held the editor for 30 minutes in a row" | Your lease chain hit the cap | Wait the 60 s cooldown so others get a turn, then lease again if still needed. |
 | `player_command`: "no longer running: stopped automatically: ..." | The watchdog stopped it (turn end, idle limit, or chat closed) | Start a new player. If it was idle-stopped mid-task, pass a larger `idle_minutes` next time. |
 | "No regular player is running" | No run_id given and no non-preview player | Pass the `run_id` from `preview_start`. |
+| "Unity MCP failed to start" or "Unity's MCP server stopped during this call" | The broker lost its connection to Unity; the next editor call reconnects | Check the editor state (`worktree_editor_resource`), then retry once. If it fails again, tell the user the reason in the message. |
 | A broker tool behaves like its docs describe older behaviour | Your chat's broker process started before the broker was updated | Tell the user the chat needs restarting to load the new broker; don't patch around it. |
 | Compile errors from files you didn't touch | Another chat's work in progress (`editor_compile_status` names it) | Don't fix it without asking the user. Use a preview build for your own check, or wait. |
 

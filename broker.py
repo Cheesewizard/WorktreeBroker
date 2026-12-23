@@ -15,6 +15,7 @@ import sys
 import time
 from uuid import uuid4
 
+import anyio
 import psutil
 from broker_state import MCP_SERVER, PROJECT, PROJECT_NAME, routes as configured_routes, argument, fill, ai_status, player_running, read_json, run_status, snapshot, worktrees, write_json
 
@@ -22,6 +23,7 @@ from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
+from mcp.shared.exceptions import McpError
 import worktree_sync
 import activity
 import capture_view
@@ -936,8 +938,7 @@ def create_editor_server(upstream, root, route):
             # Refuse before waiting for Unity MCP to start (~18 s on a chat's first editor call).
             raise RuntimeError(f"Main editor is leased by {lease.describe(blocking)}. Retry after that, or ask the "
                                "user (the dashboard's Free the editor button ends a lease). For standalone UI work, use preview_start.")
-        session = await upstream.session()
-        async with editor_turn(lock_path, tool=name, worktree=root):
+        async with upstream.use() as session, editor_turn(lock_path, tool=name, worktree=root):
             check_development_branch(route)
             target = await editor_id(session, root)
             if name == "worktree_target":
@@ -1008,6 +1009,32 @@ def upstream_env():
             if key.upper() in {name.upper() for name in keep} or key.upper().startswith("UV_")}
 
 
+@asynccontextmanager
+async def _until_closed(read, stop):
+    """Passes the messages of the stream `read` on, and sets `stop` when it ends: Unity's server closed it, usually by
+    dying. The MCP library only shows that to calls, as an error without a text. Yields (stream, closed event)."""
+    closed = asyncio.Event()
+    sender, receiver = anyio.create_memory_object_stream(0)
+
+    async def relay():
+        try:
+            async with sender:
+                async for message in read:
+                    await sender.send(message)
+        except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+            pass  # our side is closing
+        closed.set()
+        stop.set()
+
+    task = asyncio.create_task(relay())
+    try:
+        yield receiver, closed
+    finally:
+        task.cancel()
+        await asyncio.wait([task])
+        await receiver.aclose()
+
+
 class LazyUpstream:
     """Unity's own MCP server, started in the background.
 
@@ -1015,52 +1042,85 @@ class LazyUpstream:
     Claude Code gives an MCP server 30 s to connect and dropped the broker. Now the broker answers at once; tool calls
     wait for Unity's server (up to CONNECT_SECONDS), and the first list_tools uses the tool list cached from the last
     successful start so it doesn't wait either.
+
+    A failed start or a server that stops later is not final: the next editor call starts a new one (`session`). Nothing
+    is retried while nobody asks.
     """
 
-    CONNECT_SECONDS = 120
+    CONNECT_SECONDS = 120  # how long one call waits
+    START_SECONDS = 600  # when an attempt is given up; long, because uvx may have to download the server first
+    RETRY_SECONDS = 5  # pause after a failure
     CACHE = HERE / ".runs" / "main" / "upstream-tools.json"
 
     def __init__(self, params):
         self.params = params
-        self.ready = asyncio.Event()
+        self.state = "down"  # "connecting", "up", or "down": failed, stopped or never started
+        self.ready = asyncio.Event()  # set when an attempt has come up or failed
         self.stop = asyncio.Event()
         self.client = None
         self.tools = None
         self.error = None
-        self.task = None
+        self.retry_at = 0.0
+        self.task = None  # the current attempt; older ones may still be closing and must not touch the state
+        self.tasks = set()
+        self.calls = {}  # {time limit of a running call: its session}, see use()
 
     def start(self):
-        self.task = asyncio.create_task(self.run())
+        self.state, self.client = "connecting", None
+        self.ready.clear()
+        self.stop = asyncio.Event()
+        self.task = asyncio.create_task(self.run(self.stop))
+        self.tasks.add(self.task)  # asyncio itself only keeps weak references
+        self.task.add_done_callback(self.tasks.discard)
         return self.task
 
     async def restart(self):
         """After a call was cut off: Unity MCP may still be waiting on a reply that will never come (a domain reload
-        mid-call), so drop that connection and start a fresh one. Later calls wait for it as on a first start."""
-        old = self.task
-        self.client, self.error = None, None
-        self.ready.clear()
-        self.stop.set()
-        if old is not None:
-            try:
-                await asyncio.wait_for(old, 10)
-            except (TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001 - replacing it anyway
-                old.cancel()
-        self.stop = asyncio.Event()
+        mid-call), so drop that connection and start a fresh one. Later calls wait for it as on a first start. One that
+        is still starting is left alone: calls cut off meanwhile would otherwise keep a slow start from ever finishing."""
+        if self.state == "connecting":
+            return
+        old, stop = self.task, self.stop
         self.start()
+        stop.set()
+        if old is not None and not old.done():
+            await asyncio.wait([old], timeout=10)
+            old.cancel()  # does nothing once it has finished
 
-    async def run(self):
+    def _down(self, error):
+        if self.task is not asyncio.current_task() or self.state == "down":
+            return  # replaced by a newer attempt, or already reported
+        while isinstance(error, BaseExceptionGroup):  # the MCP library's task groups wrap what went wrong
+            error = error.exceptions[0]
+        self.state, self.client, self.error = "down", None, error
+        self.retry_at = time.monotonic() + self.RETRY_SECONDS
+        self.ready.set()
+
+    async def run(self, stop):
+        """One attempt: connect, then hold the connection until `stop` is set or Unity's server goes away."""
         try:
-            async with stdio_client(self.params) as (read, write):
+            async with stdio_client(self.params) as (read, write), _until_closed(read, stop) as (read, closed):
                 async with ClientSession(read, write) as client:
-                    await client.initialize()
-                    self.tools = (await client.list_tools()).tools
-                    self.client = client
-                    self.save_cache()
-                    self.ready.set()
-                    await self.stop.wait()
+                    try:
+                        async with asyncio.timeout(self.START_SECONDS):
+                            await client.initialize()
+                            tools = (await client.list_tools()).tools
+                    except TimeoutError as error:
+                        raise RuntimeError(f"it did not answer within {self.START_SECONDS} s") from error
+                    if self.task is asyncio.current_task():
+                        self.client, self.tools, self.error, self.state = client, tools, None, "up"
+                        self.save_cache()
+                        self.ready.set()
+                    try:
+                        await stop.wait()
+                    finally:
+                        for limit, session in self.calls.items():
+                            if session is client:
+                                limit.reschedule(0)  # no answer can come any more
+                    if closed.is_set():
+                        self._down("its process stopped")
         except Exception as error:  # noqa: BLE001 - reported to the next caller instead of killing the broker
-            self.error = error
-            self.ready.set()
+            self._down(error)
 
     def save_cache(self):
         try:
@@ -1076,13 +1136,49 @@ class LazyUpstream:
             return None
 
     async def session(self):
+        """The live connection. Waits for one that is starting; starts one if the last failed or went away (at most one
+        new attempt per call, RETRY_SECONDS after the last failure)."""
+        waited = False
         try:
-            await asyncio.wait_for(self.ready.wait(), self.CONNECT_SECONDS)
+            async with asyncio.timeout(self.CONNECT_SECONDS):
+                while self.client is None:
+                    if self.state == "down":
+                        if waited:
+                            raise RuntimeError(f"Unity MCP failed to start: {self.error or 'unknown error'}. "
+                                               "The next editor call tries again.")
+                        await asyncio.sleep(max(0.0, self.retry_at - time.monotonic()))
+                        if self.state != "down":
+                            continue  # another call started it meanwhile
+                        self.start()
+                    waited = True
+                    await self.ready.wait()
         except TimeoutError as error:
-            raise RuntimeError(f"Unity MCP did not start within {self.CONNECT_SECONDS} s") from error
-        if self.client is None:
-            raise RuntimeError(f"Unity MCP failed to start: {self.error}")
+            raise RuntimeError(f"Unity MCP did not start within {self.CONNECT_SECONDS} s. It may still be starting: "
+                               "retry in a minute.") from error
         return self.client
+
+    @asynccontextmanager
+    async def use(self):
+        """The live connection for one call, with a clear message if it breaks during the call. The call isn't repeated
+        here: it may have done its work before the connection broke. run() ends the calls of a connection it closes,
+        through their time limit: the MCP library can leave them waiting for an answer for ever."""
+        session = await self.session()
+        limit = asyncio.timeout(None)
+        try:
+            async with limit:
+                self.calls[limit] = session
+                try:
+                    yield session
+                finally:
+                    del self.calls[limit]
+        except (McpError, anyio.ClosedResourceError, anyio.BrokenResourceError, TimeoutError) as error:
+            if isinstance(error, TimeoutError) and not limit.expired():
+                raise
+            if isinstance(error, McpError) and error.error.code != types.CONNECTION_CLOSED:
+                raise
+            raise RuntimeError("Unity's MCP server stopped during this call, so the call may or may not have run. The "
+                               "broker reconnects on the next editor call: check the editor state "
+                               "(worktree_editor_resource) before you repeat it.") from error
 
     async def tool_list(self):
         if self.tools is not None:

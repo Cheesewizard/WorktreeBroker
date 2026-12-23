@@ -33,6 +33,12 @@ once (2-7 s, mostly importing the `mcp` package), lists tools from the copy cach
 (`.runs/main/upstream-tools.json`), and holds tool calls until Unity MCP is up (at most 120 s). If many sessions
 start at the same moment it can still miss Claude Code's 30 s; reconnect it from `/mcp`.
 
+**Reconnecting.** If Unity MCP fails to start, or its process stops later, the next editor call starts it again (at least
+5 s after the failure, one attempt per call), so the broker never needs a restart for it. Nothing is retried while no call
+asks. A call that was running when the process stopped gets an error saying so and isn't repeated, because it may already
+have done its work. A start that is still under way is never restarted by a call that runs out of time, and is given up
+after 10 min.
+
 ## Editor lease (`editor_lease`, `editor_release`)
 
 A lease reserves Main Unity across several calls so no other chat's calls run in between (`lease.py`). Any chat can take

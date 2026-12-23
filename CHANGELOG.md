@@ -18,6 +18,8 @@ Worktree Broker for Unity.
   which files such a command may have changed (`unknown_edits`).
 - Large commits: naming hundreds of files no longer takes minutes, or fails with `WinError 206` (command line too long).
   `commit.py --paths-from <file>` reads the paths from a file. Needs git 2.26 or later.
+- Fixed editor calls failing until the broker was restarted once Unity MCP had failed to start or its process had stopped:
+  the next editor call now reconnects. A call cut off while Unity MCP is still starting no longer starts it over.
 
 ## 0.2.0 (2026-12-05)
 
