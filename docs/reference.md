@@ -70,6 +70,7 @@ and its approval settings, and clients use them for approvals rather than puttin
 | `session_hook.py`, `session_control.py`, `session_refresh.py` | Codex lifecycle hooks and pause/resume/recover. |
 | `broker_client.py` | Command-line access to the tools. |
 | `activity.py` | The call log (`.runs/activity.jsonl`, with client and pid) and the editor's last-use stamp. |
+| `code_version.py` | Tells a chat that its broker runs older code than what is installed. |
 | `presence.py` | One file per running broker (`.runs/servers/`): client name, parents, busy, last tool. |
 | `editor_state.py` | The dashboard's main editor line and its **Free the editor** button. |
 | `lease.py` | The editor lease (`.runs/main/lease.json`). |

@@ -33,6 +33,12 @@ once (2-7 s, mostly importing the `mcp` package), lists tools from the copy cach
 (`.runs/main/upstream-tools.json`), and holds tool calls until Unity MCP is up (at most 120 s). If many sessions
 start at the same moment it can still miss Claude Code's 30 s; reconnect it from `/mcp`.
 
+**After an update.** A running broker keeps the code and `project.json` it started with. When a file it loaded changes, it
+adds a line to the next tool result, and again every 30 minutes, asking the chat to tell the user. `broker_status` names
+the changed files and the other brokers that started before the last update. The broker never restarts itself. Hooks and
+`commit.py` on the command line always run the saved code. Brokers from before this check can't notice it themselves,
+but `broker_status` from a newer one lists them.
+
 **Reconnecting.** If Unity MCP fails to start, or its process stops later, the next editor call starts it again (at least
 5 s after the failure, one attempt per call), so the broker never needs a restart for it. Nothing is retried while no call
 asks. A call that was running when the process stopped gets an error saying so and isn't repeated, because it may already

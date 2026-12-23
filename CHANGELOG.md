@@ -24,6 +24,8 @@ Worktree Broker for Unity.
   `commit_paths` and others): only a call that takes the editor counts as use.
 - Builds are refused with a clear message while the output drive has less than `builds.min_free_gb` (default 10) free, after
   deleting old builds beyond `builds.keep`.
+- A broker that runs older code than what is installed says so in a tool result (once, then every 30 minutes), and
+  `broker_status` lists outdated brokers.
 
 ## 0.2.0 (2026-12-05)
 

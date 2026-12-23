@@ -13,6 +13,7 @@ import json
 import time
 
 from broker_state import EDITOR_FILES, HERE
+import code_version
 import editor_holder
 import presence
 
@@ -119,7 +120,7 @@ def logged(route_name, worktree, on_timeout=None):
                         "state (worktree_editor_resource) and retry once. Do not switch to Unity MCP directly; if it "
                         "fails again, stop and tell the user.") from error
                 ok = True
-                return compact(result)
+                return code_version.with_note(compact(result))
             except Exception as failure:
                 # The message only (e.g. "Main editor is leased by ..."), never arguments or results.
                 error = (str(failure) or type(failure).__name__)[:200]

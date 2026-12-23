@@ -27,6 +27,7 @@ from mcp.shared.exceptions import McpError
 import worktree_sync
 import activity
 import capture_view
+import code_version
 import editor_holder
 import lease
 import presence
@@ -262,8 +263,14 @@ def dashboard_status():
         build = compile_status.summary(live_reload_tool.main_worktree())
     except Exception:  # noqa: BLE001 - status is best effort
         build = None
+    changed = code_version.changed()
+    older = code_version.older_brokers(presence.live())
     return {"editor": {"lease": lease.describe(held) if held else None, "build": build or "compiles (or unknown)"},
             "worktrees": worktrees_out,
+            **({"this_broker_is_outdated": {"changed_since_it_started": changed}} if changed else {}),
+            **({"brokers_started_before_the_last_update": [
+                {"who": presence.client_label(record.get("client")), "worktree": Path(record.get("worktree") or "?").name,
+                 "pid": record.get("pid")} for record in older]} if older else {}),
             "preview": ("Use preview_start for an independent UI run while Main is leased." if held and PROJECT.get("preview")
                         else None)}
 
@@ -1224,6 +1231,7 @@ async def main():
     parser.add_argument("--worktree", default=os.getcwd())
     parser.add_argument("--start-bot", action="store_true")
     args = parser.parse_args()
+    code_version.remember()
     root, route = load_route(args.worktree)
     if not args.start_bot:
         presence.register(route["name"], root)  # any MCP client shows on the dashboard, hooks or not

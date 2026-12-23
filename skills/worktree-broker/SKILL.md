@@ -34,7 +34,7 @@ the user what the broker said.
 | "No regular player is running" | No run_id given and no non-preview player | Pass the `run_id` from `preview_start`. |
 | "Build not queued: C:\ has N GB free" | The drive is almost full | Tell the user. Don't delete builds or other files yourself. `preview_start` without `refresh` still opens the newest finished preview. |
 | "Unity MCP failed to start" or "Unity's MCP server stopped during this call" | The broker lost its connection to Unity; the next editor call reconnects | Check the editor state (`worktree_editor_resource`), then retry once. If it fails again, tell the user the reason in the message. |
-| A broker tool behaves like its docs describe older behaviour | Your chat's broker process started before the broker was updated | Tell the user the chat needs restarting to load the new broker; don't patch around it. |
+| "this chat's broker is older than the installed one", or a tool behaves like its docs describe older behaviour | Your chat's broker process started before the broker was updated | Tell the user the chat needs restarting to load the new broker; don't patch around it. |
 | Compile errors from files you didn't touch | Another chat's work in progress (`editor_compile_status` names it) | Don't fix it without asking the user. Use a preview build for your own check, or wait. |
 
 ## Committing in a shared checkout
