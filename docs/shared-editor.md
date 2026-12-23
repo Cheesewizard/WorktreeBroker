@@ -100,9 +100,13 @@ A shared editor left in Play mode (on a menu, or behind a half-finished capture)
 chat. The activity log records editor use, and the guard stops Play mode nobody is using.
 
 **Activity log.** Every broker tool call is appended to `.runs/activity.jsonl`: time, route, worktree, tool, seconds
-and ok, but never arguments or results. The file rotates at 2 MB. Calls that touch the main editor also refresh
-`<project>/Library/WorktreeBroker/editor-last-activity`, a one-line timestamp. Broker-only tools (`broker_status`,
-`sync_*`, `bot_*` and so on) don't count as editor use.
+and ok, but never arguments or results. The file rotates at 2 MB.
+
+A call counts as editor use only once it has the editor's lock (`broker.editor_turn`): it then refreshes
+`<project>/Library/WorktreeBroker/editor-last-activity`, a one-line timestamp, at the start, every minute while it runs and
+at the end. Work in standalone players, builds, commits and checks doesn't count, and neither does a call refused
+because another chat has the editor. (It used to go by a list of tools that don't use the editor; newer tools were
+missing from it, so work in a player kept an idle Play mode alive.)
 
 JSON state files (leases, presence, caches, run manifests) are written atomically (temporary file, then replace), with a
 retry while the dashboard has the file open. Temporary files are never left behind.

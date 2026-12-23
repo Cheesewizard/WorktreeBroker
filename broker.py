@@ -3,7 +3,7 @@
 import argparse
 import asyncio
 import ctypes
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from hashlib import sha256
 import json
 import msvcrt
@@ -197,7 +197,8 @@ async def editor_turn(path, leased=True, tool="a tool", worktree=None):
             lease.touch()  # the holder is using its lease, so it doesn't lapse as idle (lease.py)
         completion = {"captured": False}
         try:
-            yield completion
+            async with activity.editor_in_use(route_name, tool) if leased else nullcontext():
+                yield completion
         finally:
             if leased:
                 lease.touch(captured=completion["captured"])

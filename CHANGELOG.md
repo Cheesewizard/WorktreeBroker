@@ -20,6 +20,8 @@ Worktree Broker for Unity.
   `commit.py --paths-from <file>` reads the paths from a file. Needs git 2.26 or later.
 - Fixed editor calls failing until the broker was restarted once Unity MCP had failed to start or its process had stopped:
   the next editor call now reconnects. A call cut off while Unity MCP is still starting no longer starts it over.
+- The idle Play mode guard is no longer held off by calls that don't use the editor (`player_*`, `build_*`,
+  `commit_paths` and others): only a call that takes the editor counts as use.
 
 ## 0.2.0 (2026-12-05)
 
