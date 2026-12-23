@@ -82,7 +82,7 @@ and its approval settings, and clients use them for approvals rather than puttin
 | `commit.py` | Path-only commits through a private index, one at a time per checkout. |
 | `usage.py` | Token usage per worktree and chat from Claude Code and Codex transcripts (the Usage page). |
 | `freshness.py` | Worktree drift (behind, overlap with main) and `worktree_update`'s safe merge. |
-| `housekeeping.py` | Prunes old run data in the background at broker start (once an hour at most); `python housekeeping.py` forces a pass. |
+| `housekeeping.py` | Prunes old run data once an hour while a broker is open; `python housekeeping.py` forces a pass. |
 | `project.json`, `project.example.json` | The project's description (template: `project.example.json`; see [Project configuration](configuration.md#project-configuration)). |
 | `routes.json`, `routes.example.json` | The worktrees served and their routes (template: `routes.example.json`). |
 | `unity-package/` | The Unity package (`com.philipigo.worktreebroker`): CompileReport, LiveStyles, LiveReload, BrokerCapture, EditorIdleGuard, BrokerFiles, and `Editor/BuildQueue.cs` (the build queue and its `[BuildHandler]` hook). |

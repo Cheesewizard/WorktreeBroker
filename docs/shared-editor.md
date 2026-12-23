@@ -117,8 +117,10 @@ missing from it, so work in a player kept an idle Play mode alive.)
 JSON state files (leases, presence, caches, run manifests) are written atomically (temporary file, then replace), with a
 retry while the dashboard has the file open. Temporary files are never left behind.
 
-**Housekeeping** (`housekeeping.py`). Every broker prunes old run data in a background thread when it starts, at most once
-an hour (marker `.runs/housekeeping.stamp`). `python housekeeping.py` forces a pass. What is kept:
+**Housekeeping** (`housekeeping.py`). Old run data is pruned once an hour for as long as any broker is open: each one looks
+when it starts and again when the hour is up (marker `.runs/housekeeping.stamp`), and only one does it. The pass runs as its
+own process with the installed code and `project.json`, so a broker that has been open for days doesn't delete by old
+limits. `python housekeeping.py` forces a pass. What is kept:
 
 - captures: the newest 60 per route and anything from the last day, with their layout JSON;
 - verify work folders used in the last 7 days;

@@ -1235,10 +1235,10 @@ async def main():
     root, route = load_route(args.worktree)
     if not args.start_bot:
         presence.register(route["name"], root)  # any MCP client shows on the dashboard, hooks or not
-        # Prune old run data (at most hourly, see housekeeping.py) without delaying the MCP handshake.
+        # Prune old run data now and every hour (housekeeping.py) without delaying the MCP handshake.
         import housekeeping
         import threading
-        threading.Thread(target=lambda: _quietly(housekeeping.run), daemon=True).start()
+        threading.Thread(target=housekeeping.keep_going, daemon=True).start()
         # Players left without a watchdog (from older brokers, or one that died) get one, so they stop when idle.
         threading.Thread(target=lambda: _quietly(players.adopt_orphans), daemon=True).start()
     if route["kind"] == "player":

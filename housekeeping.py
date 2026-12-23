@@ -18,16 +18,22 @@ and deletes the rest:
 | turn-end marks (`.runs/turns/<broker pid>.json`) | while that broker process is alive |
 | launch locks (`.runs/players/launch-*.lock`) | while a start holds one, and for an hour after |
 
-`run()` is cheap and throttled to once an hour (a marker file), so every broker can call it at start. Outside the broker's own
+Every broker keeps this going while it is open (`keep_going`, a background thread): at its start and then whenever an hour
+has passed since the last pass by any of them. The pass itself is a new process (`python housekeeping.py --if-due`), not
+the broker's own code, because a broker can be open for days: with the code and project.json it started with, it would go
+on deleting by limits that have been changed since. A lock lets only one pass run at a time. Outside the broker's own
 folders it touches only the snapshot refs it created itself, the two build folders builds.py manages and the build
 queue's old result files.
 """
 
 import json
+import random
 import re
 import shutil
 import subprocess
+import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from broker_state import HERE, PROJECT, REPOSITORY
@@ -37,6 +43,7 @@ MARKER = RUNS / "housekeeping.stamp"
 HOUR, DAY = 3600, 86400
 KEEP_CAPTURES = 60
 KEEP_PLAYER_CAPTURES, MAX_PLAYER_CAPTURES_GB = 500, 1  # defaults of project.json player.keep_captures, max_captures_gb
+LONGEST_START_DELAY = 60  # seconds; brokers waiting for the same hour don't all start a process at once
 PLAYER_CAPTURE = re.compile(r"capture-[0-9a-f]{32}\.png")  # players.capture's own files, nothing else in a run folder
 
 
@@ -223,13 +230,63 @@ def _launch_locks(now):
     return removed
 
 
-def run(force=False, now=None):
-    """Prune once an hour at most. Returns {what: items removed}, or None when skipped by the throttle."""
+def due_in(now=None):
+    """Seconds until the next pass; 0 when it is due."""
     now = time.time() if now is None else now
-    if not force and MARKER.exists() and _age(MARKER, now) < HOUR:
-        return None
+    if not MARKER.exists():
+        return 0
+    return min(HOUR, max(0, HOUR - _age(MARKER, now)))  # at most an hour, even if the clock was set back
+
+
+@contextmanager
+def _only_one():
+    """Yields whether this process may prune now: False while another one is at it."""
+    import msvcrt
+
     MARKER.parent.mkdir(parents=True, exist_ok=True)
-    MARKER.write_text(str(now), encoding="utf-8")
+    with MARKER.with_suffix(".lock").open("a+b") as handle:
+        handle.seek(0)
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def run(force=False, now=None):
+    """Prune once an hour at most. Returns {what: items removed}, or None when it isn't due or another process is
+    pruning. force: prune even if it isn't due."""
+    now = time.time() if now is None else now
+    if not force and due_in(now) > 0:
+        return None
+    with _only_one() as mine:
+        if not mine or (not force and due_in(now) > 0):  # done by another process just before we got the lock
+            return None
+        MARKER.write_text(str(now), encoding="utf-8")
+        return _prune(now)
+
+
+def keep_going(wait=time.sleep):
+    """Runs in a broker's background thread for as long as the broker is open, see the top of this file."""
+    while True:
+        try:
+            if due_in() <= 0:
+                subprocess.run([sys.executable, str(HERE / "housekeeping.py"), "--if-due"], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=str(HERE),
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            # Not due yet: until it is. Still due (it failed, or another process is pruning): not again right away.
+            pause = due_in() or 10 * 60
+        except Exception:  # noqa: BLE001 - tidying up must never disturb the broker
+            pause = HOUR
+        wait(pause + random.uniform(1, LONGEST_START_DELAY))
+
+
+def _prune(now):
     return {
         "captures": _captures(now),
         "verify": _old_children(RUNS / "verify", 7 * DAY, now),
@@ -246,4 +303,5 @@ def run(force=False, now=None):
 
 
 if __name__ == "__main__":
-    print(json.dumps(run(force=True), indent=2))
+    done = run(force="--if-due" not in sys.argv[1:])
+    print(json.dumps(done, indent=2) if done is not None else "Nothing done: not due yet, or another process is pruning.")

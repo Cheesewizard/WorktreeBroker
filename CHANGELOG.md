@@ -30,6 +30,8 @@ Worktree Broker for Unity.
   from the last day or a running player (`player.keep_captures`, `player.max_captures_gb`). They used to pile up for 7 days.
 - Fixed `--patch` calling a patch corrupt after single lines were taken out of a hunk: the headers were corrected too late.
   Hunks and files with no changes left are skipped.
+- Housekeeping now runs every hour while a broker is open, not only when one starts, and always with the installed code and
+  settings.
 
 ## 0.2.0 (2026-12-05)
 

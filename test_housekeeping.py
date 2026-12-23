@@ -77,6 +77,66 @@ def test_the_last_day_and_running_players_are_left_alone(runs, monkeypatch):
     assert housekeeping._player_captures(time.time()) == 0 and unknown.exists()
 
 
+@pytest.fixture
+def marker(tmp_path, monkeypatch):
+    monkeypatch.setattr(housekeeping, "MARKER", tmp_path / "housekeeping.stamp")
+    passes = []
+    monkeypatch.setattr(housekeeping, "_prune", lambda now: passes.append(now) or {"captures": 0})
+    return housekeeping.MARKER, passes
+
+
+def test_one_pass_an_hour(marker):
+    stamp, passes = marker
+    assert housekeeping.due_in() == 0
+    assert housekeeping.run() == {"captures": 0} and housekeeping.run() is None
+    assert HOUR - 60 < housekeeping.due_in() <= HOUR
+    os.utime(stamp, (time.time() - HOUR - 1,) * 2)
+    assert housekeeping.due_in() == 0 and housekeeping.run() is not None
+    assert housekeeping.run(force=True) is not None and len(passes) == 3
+    os.utime(stamp, (time.time() + 5 * DAY,) * 2)  # the clock was set back: not days without a pass
+    assert housekeeping.due_in() == HOUR
+
+
+def test_only_one_process_prunes_at_a_time(marker):
+    _, passes = marker
+    with housekeeping._only_one() as mine:
+        assert mine
+        assert housekeeping.run() is None and housekeeping.run(force=True) is None and passes == []
+    assert housekeeping.run() is not None
+
+
+def test_an_open_broker_keeps_pruning_with_the_installed_code(marker, monkeypatch):
+    stamp, passes = marker
+    started, waits = [], []
+
+    class Closed(Exception):
+        pass
+
+    def process(command, **options):
+        started.append(command)
+        assert options["creationflags"] and options["stdin"] == housekeeping.subprocess.DEVNULL
+        if len(started) == 3:
+            raise OSError("no process could be started")
+        if len(started) != 2:
+            housekeeping.run()  # what the process does; the second one fails
+
+    def wait(seconds):
+        waits.append(seconds)
+        if len(waits) == 4:
+            raise Closed
+        if len(waits) != 2:
+            os.utime(stamp, (time.time() - HOUR - 1,) * 2)  # an hour goes by
+
+    monkeypatch.setattr(housekeeping.subprocess, "run", process)
+    with pytest.raises(Closed):
+        housekeeping.keep_going(wait)
+    assert started[0] == [sys.executable, str(housekeeping.HERE / "housekeeping.py"), "--if-due"]
+    assert len(started) == 4 and len(passes) == 2
+    late = housekeeping.LONGEST_START_DELAY + 1
+    assert HOUR - 60 < waits[0] <= HOUR + late and 600 < waits[1] <= 600 + late  # after a failure: not at once
+    assert HOUR < waits[2] <= HOUR + late
+
+
 @pytest.mark.parametrize("value", ["many", None, -1, True])
 def test_a_wrong_setting_means_the_default(runs, monkeypatch, value):
     monkeypatch.setattr(housekeeping, "PROJECT", {"player": {"keep_captures": value, "max_captures_gb": value}})
