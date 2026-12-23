@@ -1,9 +1,10 @@
 # Worktree Broker for Unity
 
-The Worktree Broker for Unity is an MCP server, a small Unity package and a desktop dashboard. Together they let several
-AI coding chats, each in its own git worktree of one Unity project, share **one** open Unity editor without getting in
-each other's way. Only the main checkout opens Unity. Each worktree chat gets a narrow, locked set of tools that check
-and show its work in that editor, and nothing it does there writes to the main checkout's files.
+The Worktree Broker for Unity is an MCP server, a small Unity package and a desktop dashboard. It lets AI coding chats
+build, run, test and look at a Unity game on their own, and share **one** open Unity editor without getting in each
+other's way. It works for one long-running chat in the main checkout, for several chats there at once, and for chats that
+each have their own git worktree. Only the main checkout opens Unity. A chat in another worktree gets a narrow, locked set
+of tools that check and show its work in that editor, and nothing it does there writes to the main checkout's files.
 
 Status: 0.2.0. Tested on Windows 11 with Unity 6000.4. Possibly rough edges on other setups
 
@@ -11,12 +12,29 @@ Status: 0.2.0. Tested on Windows 11 with Unity 6000.4. Possibly rough edges on o
 
 ## Who it's for
 
-It's for a developer who runs **several Claude Code or Codex chats at once** on one Unity project, each in its own git
-worktree, and can't afford one editor per worktree. A Unity 6 editor often needs 2-3 GB plus most of a gigabyte per asset
-import worker, and a fresh worktree's first import is slow, so a few editors can exhaust a 32 GB machine.
+It's for a developer who works on one Unity project with Claude Code or Codex, in any of these ways:
+
+- **One long chat in the main checkout.** The chat builds the game, starts players, drives them, takes screenshots and
+  commits, for hours or overnight. The editor is only taken for the few minutes a build runs. The broker looks after what a
+  long run leaves behind: it stops players when the turn ends or they sit idle, keeps only the newest builds and screenshots, refuses
+  builds when the drive is nearly full, and reconnects to Unity when the connection breaks.
+- **Several chats in the main checkout.** They also take turns with the editor and share one build queue, and a chat is
+  stopped from committing another's unfinished edits (Claude Code chats' edits only; Codex's aren't recorded).
+- **Several chats, each in its own git worktree.** They also see their UI changes in the one open editor. A Unity 6 editor
+  often needs 2-3 GB plus most of a gigabyte per asset import worker, and a fresh worktree's first import is slow, so one
+  editor per worktree can exhaust a 32 GB machine.
+
+You can start with one chat and add more later: the setup is the same.
 
 ### What it's good for
 
+- **Testing in a real player.** `preview_start` opens a cached development build in seconds and says which files have
+  changed since it was built. `player_command` runs Unity Pipeline commands inside it (clicks, keys, C#, the project's own
+  commands) and `player_capture` takes a screenshot. Several can run at once, and none of it takes the editor. It needs
+  `com.unity.pipeline` and a preview build set up in `project.json`. See [Players](docs/players.md).
+- **Queued player builds.** `build_player` queues a player build in the main editor. Each request is its own file, so two
+  chats can't overwrite each other's, and the editor builds them one at a time while it is idle. Only the newest five
+  are kept. See [Player builds](docs/builds.md).
 - **Live UI reloads from a worktree.** A worktree chat edits a `.uss` stylesheet, or the body of a C# view method tagged
   `[MethodReload]`, then calls `ui_live_reload`. The running game in the main editor picks up the change in memory and the
   chat gets a screenshot back, usually in 0.25 to 2 seconds of editor time. `ui_revert` undoes it. The main checkout's
@@ -34,25 +52,19 @@ import worker, and a fresh worktree's first import is slow, so a few editors can
   checks: the broker runs them and parses their output.
 - **Safe commits in a shared checkout.** `commit_paths` (or `python commit.py -m "..." -- <paths>`) commits only the
   paths you name, through a private index, one commit at a time per checkout. Another chat's staged files are never swept
-  in. It never pushes.
+  in, and a file that another Claude Code chat has edited since its last commit is refused, naming that chat. It never pushes.
 - **The integrate preview.** `integrate` merges several worktrees' saved state onto main using git objects only (no
   checkout, no index, no branch is moved) and reports conflicts. `ui_live_reload` with `integration` then shows the
   combined UI in the main editor.
 - **Worktree drift.** `worktree_freshness` says how far a worktree is behind main and whether its changes overlap main's
   uncommitted work. `worktree_update` does a safe merge or refuses.
-- **Queued player builds.** `build_player` queues a player build in the main editor. Each request is its own file, so two
-  chats can't overwrite each other's, and the editor builds them one at a time while it is idle. See [Player builds](docs/builds.md).
-- **Parallel UI previews.** `preview_start` reuses a cached development build, with a separate process per run.
-  It queues one shared build on a cache miss. Use `player_command` and `player_capture` without taking an editor lease.
-- **Driving running players.** `player_start` launches a development build and `player_command` runs Unity Pipeline
-  commands inside it, including the project's own. A player can keep running after the chat that started it closes. See [Players](docs/players.md).
 - **The dashboard.** A Tk window shows every worktree, which chat is running or waiting for you, who holds the editor,
   the last compile, Unity and player memory, and token use per worktree and chat, read from local transcripts.
 
 ### What it's NOT good for
 
-- **One developer with one chat.** Use Unity's own MCP server directly. The broker only pays off when several chats
-  compete for one editor.
+- **A chat that only makes a few editor calls.** If you use one chat, never build or run players, and don't need the commit
+  or cleanup tools, Unity's own MCP server is simpler. The broker adds setup and a process per chat for what it does.
 - **Projects that aren't Unity.** Everything is built around a Unity editor, Unity MCP and Unity's Pipeline package.
 - **macOS and Linux.** It's Windows only for now: `msvcrt` file locks, `NtQuerySystemInformation`, `taskkill`, Win32 window
   APIs and pywin32 counters.
@@ -71,8 +83,8 @@ import worker, and a fresh worktree's first import is slow, so a few editors can
 ## Requirements
 
 - Windows 10 or 11.
-- Python 3.12 or later (3.13 tested) with `pip install -r requirements.txt` (`mcp` 1.29, `psutil`, `websockets`, `pywin32`).
-- git, and [uv](https://docs.astral.sh/uv/) for `uvx`, which starts Unity's MCP server (`mcpforunityserver==10.3.0`).
+- Python 3.12 or later (3.13 tested) with `pip install -r requirements.txt` (`mcp` 1.29, `pillow`, `psutil`, `websockets`, `pywin32`).
+- git 2.26 or later, and [uv](https://docs.astral.sh/uv/) for `uvx`, which starts Unity's MCP server (`mcpforunityserver==10.3.0`).
 - Unity 6 (tested on 6000.4) with the Unity project at the repository root, the `com.coplaydev.unity-mcp` package (keep
   it matching the pinned server) and this repository's `unity-package/` (`com.philipigo.worktreebroker`).
 - Optional: `com.unity.pipeline` (0.10.0-exp.1 or later; 1.0.0 tested) for C# view reload and the player tools. Without
@@ -120,11 +132,42 @@ where this folder sits, and never needs editing by hand. Run it with the Python 
 [Setup and configuration](docs/configuration.md) has the details, [Reference](docs/reference.md#token-cost) says what
 the broker costs each chat in context, and "Known limitations" below lists what isn't done yet.
 
+## How to use it
+
+You talk to your chat as usual; it calls the broker's tools. `worktree_capabilities` tells it what it can do where it is,
+and the `worktree-broker` skill teaches it the rest. Things you can ask for:
+
+| You say | What the chat does |
+| --- | --- |
+| "Open a preview and check the inventory screen" | `preview_start`, then `player_command` to get there and `player_capture` to look. It reads `contents` first, to see whether the build has the change you mean. |
+| "Make a new build with today's changes and test it" | `preview_start` with `refresh`, `build_status` until it's done, then `preview_start` again. The editor has to be out of Play mode. |
+| "Keep improving this overnight" | The same in a loop. Players stop by themselves, old builds and screenshots are deleted, and nothing waits for a click from the broker. |
+| "Enter Play mode in the editor and step through it" | `editor_lease`, the editor calls, then `editor_release`. |
+| "Commit your work" | `commit_paths` with only its own files. Pushing is never done by the broker. |
+| "Show me this worktree's UI in the game" | `ui_live_reload` (from a worktree, with the main editor in Play mode). |
+
+**One long chat.** Start it in the main checkout and leave it open. You don't need worktrees, a lease for single calls, or
+the dashboard. Set `preview.executable` in `project.json` once ([Players](docs/players.md#parallel-ui-previews)), so the
+chat can test without the editor. Saved changes reach a player only in a new build.
+
+**Adding a second chat.** Just start it. In the same checkout both chats see each other's files at once; when they edit
+the same file, each commits only its own lines ([how](docs/checks-and-git.md#another-chats-edits-in-the-same-file)). Give a
+chat its own git worktree when its changes should stay apart until you merge them.
+
+**What cleans itself up.** Players stop when the chat's turn ends or after 10 idle minutes. The newest 5 builds and 500
+screenshots are kept, and other run data for days ([what is kept](docs/shared-editor.md#activity-log-and-the-editor-guard)).
+Put a file named `KEEP` in a build's folder to keep that build. Copy a screenshot elsewhere if you need it for longer.
+
+**After updating the broker.** A running broker keeps its old code. It tells its chat so, and `broker_status` lists every
+outdated one. Reconnect the broker in that chat (Claude Code: `/mcp`). If `broker_status` still lists it afterwards, close
+the chat and open it again.
+
 ## The problem it solves
 
-A Unity project is developed by several AI chats in parallel, each in its own git worktree so they don't overwrite each
-other's files. The obvious way to let each chat check its work in Unity is to open one editor per worktree, but each
-editor costs gigabytes of memory and a slow first import, so that stops scaling after a few worktrees.
+A long chat that tests its own work needs builds, players and the editor, and leaves something behind each time. Several
+chats need all of that at once. With git worktrees they don't overwrite each other's files, but the obvious way to let
+each chat check its work in Unity, one editor per worktree, doesn't last: each editor costs gigabytes of memory and a slow
+first import.
 
 The broker keeps **one** editor (the main checkout named in `routes.json`) and gives every chat a safe, narrow way
 to use it:
@@ -133,6 +176,8 @@ to use it:
 | --- | --- |
 | Too many Unity editors | Only the main checkout opens Unity. Worktree chats get tools instead of an editor. |
 | Calls going to the wrong editor | Every editor call is pinned to the main checkout's exact `Assets` path, and the checkout must be on its configured development branch. |
+| Testing blocks the editor | Chats test in standalone players from a shared build cache, several at a time. |
+| Long runs fill the disk and leave players running | Players stop with the turn or when idle; builds, screenshots and run data have limits, checked every hour. |
 | Two chats driving the editor at once | Editor calls take a shared lock, so one chat's calls never land in the middle of another's. |
 | Worktrees can't see their UI changes | `ui_live_reload` applies a worktree's stylesheets and view code to the running game and returns a screenshot, in well under a second of editor time. The main checkout's files are never written. |
 | Sharing unfinished work between worktrees | `sync_publish` / `sync_preview` snapshot saved edits and preview a three-way merge without touching either checkout or its git index. |
@@ -185,6 +230,6 @@ Start any session by calling `worktree_capabilities`: it says which route you're
   compiled into the main editor. Everything else a worktree changes reaches the main editor only once it is merged into
   the main checkout.
 - `verify` runs checks you configure. The broker ships no compile check of its own (see [Bring your own compile check](docs/checks-and-git.md#bring-your-own-compile-check)).
-- The test suite is small (`python -m pytest`): `integrate`, `install.py`, `commit.py --untrack`, the default routes,
-  the build queue's file protocol and the player tools against a fake Pipeline server. The other tools have no automated
-  tests yet.
+- The test suite (`python -m pytest`, also run on GitHub for Python 3.12 and 3.13) uses throwaway folders and stand-ins for
+  Unity. It covers commits and the edit guard, builds, players, cleanup, the Unity connection, `integrate` and
+  `install.py`. Nothing in it runs Unity, so the C# package and live reload are only tested by hand.

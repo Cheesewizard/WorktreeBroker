@@ -4,37 +4,50 @@ Worktree Broker for Unity.
 
 ## Unreleased
 
+**Upgrading from 0.2.0:** restart the brokers of open chats, and run `python install.py claude` or `codex` again to update
+the skill. Large commits need git 2.26 or later. The Unity package hasn't changed. On the first cleanup, player screenshots
+beyond the newest 500 are deleted.
+
+### New
+
+- `preview_start` and `build_status` say what a build holds: its commit, how many unsaved changes it included, and which
+  files under `Assets` and `Packages` have changed since (`contents`). Works for existing builds; the Unity package is
+  unchanged.
+- Builds are refused with a clear message while the output drive has less than `builds.min_free_gb` (default 10) free, after
+  deleting old builds beyond `builds.keep`.
+- A broker that runs older code than what is installed says so in a tool result (once, then every 30 minutes), and
+  `broker_status` lists outdated brokers.
+
+### Changed
+
 - `builds.keep` (default 5) is now one limit across `Builds/Previews` and `Builds/Players`, not five in each, and an
   absolute build output anywhere inside the builds folder is refused. Builds sent to other folders there were never
   deleted and filled the disk.
-- Fixed empty `.git/index.lock` files left in the project: the shell-command hook's `git status` could be killed at the
-  hook's time limit while it held the optional index lock. The broker now runs git with `GIT_OPTIONAL_LOCKS=0`.
+- Player screenshots have a limit: housekeeping keeps the newest 500, up to 1 GB, across all player runs, plus anything
+  from the last day or a running player (`player.keep_captures`, `player.max_captures_gb`). They used to pile up for 7 days.
+- Housekeeping now runs every hour while a broker is open, not only when one starts, and always with the installed code and
+  settings.
+- README: who the broker is for now includes one long-running chat, and a new section says how to use it.
+
+### Fixed
+
 - Fixed commits removing files from git: when the shared index missed its refresh after a commit that added a file, the
   next commit naming that file deleted it. Failed refreshes are now redone by the next commit, and a file still on disk
   is only removed with `--untrack` (new in `commit_paths`: `untrack`). For a file staged as deleted but still on disk,
   `commit.staged_deletion` in `project.json` chooses `"keep"` (default: commit it as it is and say so) or `"refuse"`.
-- Fixed shell commands' edits getting lost when the hook ran into its 10 s limit: its steps share an 8 s budget, all
-  files are logged in one write, and before the log is trimmed. If that still isn't enough, the commit guard now warns
-  which files such a command may have changed (`unknown_edits`).
+- Fixed `--patch` calling a patch corrupt after single lines were taken out of a hunk: the headers were corrected too late.
+  Hunks and files with no changes left are skipped.
 - Large commits: naming hundreds of files no longer takes minutes, or fails with `WinError 206` (command line too long).
   `commit.py --paths-from <file>` reads the paths from a file. Needs git 2.26 or later.
 - Fixed editor calls failing until the broker was restarted once Unity MCP had failed to start or its process had stopped:
   the next editor call now reconnects. A call cut off while Unity MCP is still starting no longer starts it over.
 - The idle Play mode guard is no longer held off by calls that don't use the editor (`player_*`, `build_*`,
   `commit_paths` and others): only a call that takes the editor counts as use.
-- Builds are refused with a clear message while the output drive has less than `builds.min_free_gb` (default 10) free, after
-  deleting old builds beyond `builds.keep`.
-- A broker that runs older code than what is installed says so in a tool result (once, then every 30 minutes), and
-  `broker_status` lists outdated brokers.
-- Player screenshots have a limit: housekeeping keeps the newest 500, up to 1 GB, across all player runs, plus anything
-  from the last day or a running player (`player.keep_captures`, `player.max_captures_gb`). They used to pile up for 7 days.
-- Fixed `--patch` calling a patch corrupt after single lines were taken out of a hunk: the headers were corrected too late.
-  Hunks and files with no changes left are skipped.
-- Housekeeping now runs every hour while a broker is open, not only when one starts, and always with the installed code and
-  settings.
-- `preview_start` and `build_status` say what a build holds: its commit, how many unsaved changes it included, and which
-  files under `Assets` and `Packages` have changed since (`contents`). Works for existing builds; the Unity package is
-  unchanged.
+- Fixed shell commands' edits getting lost when the hook ran into its 10 s limit: its steps share an 8 s budget, all
+  files are logged in one write, and before the log is trimmed. If that still isn't enough, the commit guard now warns
+  which files such a command may have changed (`unknown_edits`).
+- Fixed empty `.git/index.lock` files left in the project: the shell-command hook's `git status` could be killed at the
+  hook's time limit while it held the optional index lock. The broker now runs git with `GIT_OPTIONAL_LOCKS=0`.
 
 ## 0.2.0 (2026-12-05)
 

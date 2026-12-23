@@ -34,8 +34,8 @@ are on every route (main editor, source and player). Building the player is done
 
 ### Example sequence
 
-1. `build_player` with `output` set to the player's `.exe` path and `development: true`. Wait for `done`, then use the
-   `output` path.
+1. `build_player` with `output` set to the player's file name alone (`MyGame.exe`) and `development: true`. Wait for `done`,
+   then use the `output` path from the result.
 2. `player_start` with `executable` set to that path and `preset: "dev-solo"` (a preset from `project.json`, see below).
    It returns a `run_id`.
 3. `player_command` with `command: "runtime status"` and the `run_id`, to check the player is up.
