@@ -225,8 +225,17 @@ def wait(build_id, seconds=WAIT_SECONDS):
         if current["state"] == "done" or time.monotonic() >= deadline:
             if current["state"] != "done":
                 current["next"] = "Call build_status with this build_id to keep waiting."
+            elif current.get("ok"):
+                current["contents"] = contents(current)
             return current
         time.sleep(1)
+
+
+def contents(record):
+    """What went into a finished build and what changed since (build_stamp.py), or None."""
+    import build_stamp
+
+    return build_stamp.stamp(broker_state.REPOSITORY, record)
 
 
 def withdraw(build_id):
@@ -399,7 +408,8 @@ def _preview(requested_by, refresh):
                 continue
             build_id, kind, _ = parts
             if kind == "result" and record.get("ok") and output.is_file() and not refresh:
-                return {"build_id": build_id, "state": "ready", "output": str(output), "cached": True}
+                return {"build_id": build_id, "state": "ready", "output": str(output), "cached": True,
+                        "finished": record.get("finished"), "seconds": record.get("seconds")}
             if kind in {"request", "building"} and not pending:
                 try:
                     pending = state(build_id)

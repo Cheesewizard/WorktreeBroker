@@ -57,6 +57,7 @@ and its approval settings, and clients use them for approvals rather than puttin
 | --- | --- |
 | `broker.py` | MCP server: routes, editor proxy and lock, shared tools, build and player tools. |
 | `live_reload_tool.py` | `ui_live_reload` / `ui_revert` / `ui_capture` against Unity's Pipeline server (with the project's editor hooks from `project.json`). |
+| `build_stamp.py` | What a finished build holds: its commit, unsaved changes, and what changed since. |
 | `builds.py` | The build queue: request files in `Library/WorktreeBroker/builds/`, state, waiting and withdrawing (`build_player`, `build_status`, `build_list`, `build_withdraw`; see [Player builds](builds.md)). |
 | `players.py` | Player runs through Unity Pipeline's runtime server: presets, launch, commands, logs and stop (`player_start`, `player_command`, `player_list`, `player_log`, `player_stop`; see [Players](players.md#driving-a-development-player-unity-pipeline)). |
 | `test_builds_players.py` | pytest for the build queue's file protocol and the player plumbing, on throwaway folders and a fake Pipeline server. |

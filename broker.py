@@ -545,11 +545,16 @@ async def call_player_tool(name, arguments, root):
         if build["state"] != "ready":
             return build
         spec = PROJECT["preview"]
-        run = await asyncio.to_thread(players.start, build["output"], preset=spec.get("preset"),
-                                      arguments=spec.get("arguments", ()), started_by=requester, worktree=root, preview=True,
-                                      idle_minutes=arguments.get("idle_minutes"), keep=arguments.get("keep", False))
-        return {**build, **run, "source": "Cached main-checkout build. Saved edits require a compatible runtime "
-                                         "command or a refreshed build."}
+        times = {key: build.pop(key, None) for key in ("finished", "seconds")}
+        run, contents = await asyncio.gather(
+            asyncio.to_thread(players.start, build["output"], preset=spec.get("preset"),
+                              arguments=spec.get("arguments", ()), started_by=requester, worktree=root, preview=True,
+                              idle_minutes=arguments.get("idle_minutes"), keep=arguments.get("keep", False)),
+            asyncio.to_thread(builds.contents, times))
+        return {**build, **run, **({"contents": contents} if contents else {}),
+                "source": "Cached main-checkout build" + (f". {contents['summary']}" if contents else ".")
+                          + " To test edits it doesn't have: a compatible runtime command, or preview_start with "
+                            "refresh=true."}
     if name == "player_start":
         who = presence.client_label((presence.current() or {}).get("client"))
         return await asyncio.to_thread(players.start, started_by=f"{who} in {Path(root).name}", worktree=root, **arguments)

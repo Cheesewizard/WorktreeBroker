@@ -41,6 +41,20 @@ A build moves through these states:
 `Interrupted` when the editor stopped in the middle of the build. `handler` names the project's `[BuildHandler]` method,
 if there is one.
 
+A finished build also has `contents`: what is in it and what isn't.
+
+| Field | Meaning |
+| --- | --- |
+| `commit` | The commit that was checked out when the build started. |
+| `unsaved_changes_included` | How many files under `Assets` and `Packages` were changed but not committed at that moment. |
+| `changed_since`, `changed_files` | How many files there have changed since, and the newest 8 of them. They are not in the build. |
+| `built`, `minutes_ago`, `summary` | When it finished, and all of this in one sentence. |
+
+`preview_start` returns the same for the cached preview it opens. Nothing is stored for it: it is worked out from the
+result's times, git's reflog and the files' modification times (`build_stamp.py`), so it also works for older builds. Files
+that Unity rewrites itself (`*.meta`, `ProjectSettings/`) aren't counted. A change made in the 30 s before the start counts
+as not included, to be on the safe side. An unsaved change that was undone after the build isn't noticed.
+
 `build_withdraw` only removes a request that is still queued. A running build can't be stopped from outside the editor.
 Once it has started, it runs to the end.
 

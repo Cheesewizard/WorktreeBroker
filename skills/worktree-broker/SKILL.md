@@ -19,6 +19,8 @@ the user what the broker said.
 - **Players.** Prefer `preview_start` / `player_start` over the shared editor for runtime checks. Keep the `run_id`.
   `player_stop` it when you have your evidence, on failure paths too. Pass `idle_minutes` only if your gaps between
   player calls are longer than 10 minutes. Pass `keep: true` only when the user asked to have the player left open.
+  `preview_start` opens a cached build: read `contents` in its result (the commit, and `changed_files` it doesn't have)
+  before you trust a test. If a file you are testing is listed, ask for a new build with `refresh: true`.
 - **Turn end.** When your turn ends, the broker ends your lease (and Play mode, if you held the lease) and stops your
   players within ~3 s. So don't plan to reuse a player in your next turn; start a new one. A turn the user stops with
   Esc is freed when their next message arrives.

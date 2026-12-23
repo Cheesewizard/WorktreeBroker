@@ -32,6 +32,9 @@ Worktree Broker for Unity.
   Hunks and files with no changes left are skipped.
 - Housekeeping now runs every hour while a broker is open, not only when one starts, and always with the installed code and
   settings.
+- `preview_start` and `build_status` say what a build holds: its commit, how many unsaved changes it included, and which
+  files under `Assets` and `Packages` have changed since (`contents`). Works for existing builds; the Unity package is
+  unchanged.
 
 ## 0.2.0 (2026-12-05)
 
