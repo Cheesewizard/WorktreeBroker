@@ -26,6 +26,8 @@ Worktree Broker for Unity.
   deleting old builds beyond `builds.keep`.
 - A broker that runs older code than what is installed says so in a tool result (once, then every 30 minutes), and
   `broker_status` lists outdated brokers.
+- Player screenshots have a limit: housekeeping keeps the newest 500, up to 1 GB, across all player runs, plus anything
+  from the last day or a running player (`player.keep_captures`, `player.max_captures_gb`). They used to pile up for 7 days.
 
 ## 0.2.0 (2026-12-05)
 

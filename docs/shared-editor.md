@@ -124,7 +124,10 @@ an hour (marker `.runs/housekeeping.stamp`). `python housekeeping.py` forces a p
 - verify work folders used in the last 7 days;
 - sync previews for 3 days;
 - published snapshots for 14 days (their `refs/worktree-broker/snapshots/<id>` refs are deleted with them);
-- player runs for 7 days, unless still running;
+- player runs for 7 days after their last file was written, unless still running;
+- player screenshots (`player_capture`): the newest 500, up to 1 GB, across all runs. Those from the last day or of a
+  player still running stay even beyond that. Change it with `player.keep_captures` and `player.max_captures_gb` in
+  `project.json`; `0` keeps only the last day's;
 - session files, except Closed ones older than a day and any untouched for 7 days.
 - player builds in `Builds/Previews` and `Builds/Players`: the newest `builds.keep` (default 5) across both, see
   [Where builds go](builds.md#where-builds-go).

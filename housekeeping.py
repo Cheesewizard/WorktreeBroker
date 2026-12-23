@@ -11,6 +11,7 @@ and deletes the rest:
 | sync previews (`.sync/previews/*`) | last 3 days |
 | published snapshots (`.sync/published/*` and their `refs/worktree-broker/snapshots/<id>`) | last 14 days |
 | player runs (`.runs/<route>/<run id>/`) | last 7 days, and any still running |
+| player screenshots (`.runs/players/<run id>/capture-*.png`) | newest `player.keep_captures` (500) up to `player.max_captures_gb` (1) across all runs, and anything from the last day or a running player |
 | session files (`.sessions/*.json`) | everything but Closed ones older than a day and any untouched for 7 days |
 | player builds (`Builds/Previews/*`, `Builds/Players/*`) | newest `builds.keep` (default 5) across both, see builds.py |
 | build queue results (`<main>/Library/WorktreeBroker/builds/*.result.json`) | last 7 days, and the current preview's |
@@ -23,17 +24,20 @@ queue's old result files.
 """
 
 import json
+import re
 import shutil
 import subprocess
 import time
 from pathlib import Path
 
-from broker_state import HERE, REPOSITORY
+from broker_state import HERE, PROJECT, REPOSITORY
 
 RUNS, SYNC, SESSIONS = HERE / ".runs", HERE / ".sync", HERE / ".sessions"
 MARKER = RUNS / "housekeeping.stamp"
 HOUR, DAY = 3600, 86400
 KEEP_CAPTURES = 60
+KEEP_PLAYER_CAPTURES, MAX_PLAYER_CAPTURES_GB = 500, 1  # defaults of project.json player.keep_captures, max_captures_gb
+PLAYER_CAPTURE = re.compile(r"capture-[0-9a-f]{32}\.png")  # players.capture's own files, nothing else in a run folder
 
 
 def _age(path, now):
@@ -96,15 +100,57 @@ def _running(run_folder):
         return player_running(json.loads((run_folder / "run.json").read_text(encoding="utf-8")))
     except (OSError, ValueError, KeyError):
         return False
+    except Exception:  # noqa: BLE001 - Windows won't tell (access denied): count it as running
+        return True
+
+
+def _last_written(folder, now):
+    """Seconds since a file in the run folder was written. Not the folder's own time: deleting a screenshot renews that."""
+    return min((_age(path, now) for path in folder.iterdir() if path.is_file()), default=_age(folder, now))
 
 
 def _player_runs(now):
     removed = 0
     for run in RUNS.glob("*/*/run.json"):
         folder = run.parent
-        if _age(folder, now) > 7 * DAY and not _running(folder):
+        if _last_written(folder, now) > 7 * DAY and not _running(folder):
             removed += _remove(folder)
     return removed
+
+
+def _limit(name, default):
+    """A number from project.json's player section; a wrong value means the default, so it can't stop the other pruning."""
+    value = PROJECT.get("player", {}).get(name, default)
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0 else default
+
+
+def excess_player_captures(now=None):
+    """[(path, bytes)] of the player screenshots over the limit, newest first. Deletes nothing."""
+    now = time.time() if now is None else now
+    shots = []
+    for path in (RUNS / "players").glob("*/capture-*.png"):
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        if PLAYER_CAPTURE.fullmatch(path.name):
+            shots.append((stat.st_mtime, stat.st_size, path))
+    shots.sort(key=lambda shot: shot[0], reverse=True)
+    count, room = _limit("keep_captures", KEEP_PLAYER_CAPTURES), _limit("max_captures_gb", MAX_PLAYER_CAPTURES_GB) * 1024 ** 3
+    excess, running, used = [], {}, 0
+    for index, (stamp, size, path) in enumerate(shots):
+        used += size
+        if (index < count and used <= room) or now - stamp <= DAY:
+            continue
+        if path.parent not in running:
+            running[path.parent] = _running(path.parent)
+        if not running[path.parent]:
+            excess.append((path, size))
+    return excess
+
+
+def _player_captures(now):
+    return sum(_remove(path) for path, _ in excess_player_captures(now))
 
 
 def _sessions(now):
@@ -190,6 +236,7 @@ def run(force=False, now=None):
         "previews": _old_children(SYNC / "previews", 3 * DAY, now),
         "published": _published(now),
         "player_runs": _player_runs(now),
+        "player_captures": _player_captures(now),
         "sessions": _sessions(now),
         "builds": _builds(),
         "build_results": _build_results(now),
