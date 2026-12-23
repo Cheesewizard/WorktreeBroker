@@ -94,17 +94,30 @@ python tools/WorktreeBroker/commit.py -F message.txt --dry-run -- path
 python tools/WorktreeBroker/commit.py -m "Stop tracking local config" --untrack routes.json -- .gitignore
 ```
 
-`--untrack <path>` (repeatable, command line only) stops tracking a file but keeps it on disk, like `git rm --cached`,
-inside the same private-index commit, so nothing is staged in the shared index first. A named path that is already
-staged as deleted in the shared index (someone ran `git rm --cached`, for example on a submodule whose folder is still on
-disk) is treated the same way: the commit records the deletion, the files stay, and the result lists it under
-`staged_deletions` with a `note`. (Before, the private index re-added it from disk and the shared index's deletion was
-reset away.)
+`--untrack <path>` (repeatable; `commit_paths`: `untrack`) stops tracking a file but keeps it on disk, like `git rm --cached`,
+inside the same private-index commit, so nothing is staged in the shared index first. It is the only way to stop tracking a file that is still on disk.
+
+**Staged as deleted, but still on disk.** Someone ran `git rm --cached`, or the shared index is stale: a commit added the
+file, but another git command held `index.lock`, so the index never learned about it. The two look the same to git. The
+tool used to take both as a removal, and once deleted 12 files from a project that way. Now it never guesses a removal,
+and `commit.staged_deletion` in `project.json` chooses what a commit naming such a file does:
+
+- `"keep"` (default): commit the file as it is on disk and list it under `kept_tracked` with a `note`. Nothing stops, so
+  chats left working overnight keep going. After a deliberate `git rm --cached`, commit again with `--untrack`.
+- `"refuse"`: commit nothing until the removal is confirmed with `--untrack` or the deletion is unstaged. Safer against
+  overlooking a removal you meant, but an unattended chat may stop there.
+
+A staged deletion under a named folder that isn't named itself is refused with either choice, because it may be another
+chat's. A file gone from disk is committed as a removal, as always.
+
+**Failed refreshes repair themselves.** Before moving HEAD, the tool records the committed paths and their old index
+entries in `worktree-broker-refresh.json` in the git dir, and clears them once the shared index is refreshed. If that
+fails or the process dies, the next commit redoes it, skipping paths whose index entry changed in the meantime.
 
 Paths are matched to git's spelling: on Windows a path typed as `assets/foo.cs` commits the tracked `Assets/Foo.cs` and
 the result shows `case_resolved`; a path that matches two tracked folders spelled differently is refused, naming both.
 
-Through the broker: `commit_paths {paths, message, dry_run, patch, include_others}` on every route.
+Through the broker: `commit_paths {paths, message, dry_run, untrack, patch, include_others}` on every route.
 
 ### Another chat's edits in the same file
 

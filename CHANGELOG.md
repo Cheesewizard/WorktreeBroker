@@ -9,6 +9,10 @@ Worktree Broker for Unity.
   deleted and filled the disk.
 - Fixed empty `.git/index.lock` files left in the project: the shell-command hook's `git status` could be killed at the
   hook's time limit while it held the optional index lock. The broker now runs git with `GIT_OPTIONAL_LOCKS=0`.
+- Fixed commits removing files from git: when the shared index missed its refresh after a commit that added a file, the
+  next commit naming that file deleted it. Failed refreshes are now redone by the next commit, and a file still on disk
+  is only removed with `--untrack` (new in `commit_paths`: `untrack`). For a file staged as deleted but still on disk,
+  `commit.staged_deletion` in `project.json` chooses `"keep"` (default: commit it as it is and say so) or `"refuse"`.
 
 ## 0.2.0 (2026-12-05)
 

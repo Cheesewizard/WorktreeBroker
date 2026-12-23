@@ -26,9 +26,17 @@ clears only this chat's edits to those files: the other chat's leftover lines st
 commit.
 
 Named paths are matched to git's spelling: on Windows `assets/foo.cs` is the tracked `Assets/Foo.cs` (`case_resolved`
-in the result). A named path the shared index has staged as deleted (`git rm --cached`, for example a submodule whose
-folder is still on disk) is committed as a deletion, like --untrack, and the files stay on disk (`staged_deletions`);
-without this the private index would add it back from disk and the shared index's deletion would be reset away.
+in the result).
+
+Staged as deleted, still on disk: a stale shared index (it missed the refresh after a commit that added the file) looks
+exactly like a deliberate `git rm --cached`. Taking it as a removal once deleted 12 files from a project, so a removal
+is never guessed: only --untrack stops tracking a file that is still on disk. project.json `commit.staged_deletion` says
+what a commit naming such a file does: "keep" (default) commits it as it is on disk and says so (`kept_tracked`), so an
+unattended chat is never stopped; "refuse" commits nothing until --untrack is passed or the file is unstaged.
+
+Failed refreshes: the committed paths and their old index entries are written to worktree-broker-refresh.json in the git
+dir before HEAD moves and cleared after the refresh, so a refresh that failed (index.lock held) or never ran (process
+killed) is redone at the start of the next commit. Paths whose index entry changed since are left alone.
 
 CLI: python tools/WorktreeBroker/commit.py -m "message" [-C <checkout>] [--dry-run] [--untrack <path>]
      [--patch <file>] [--include-others] -- <path> ...
@@ -37,6 +45,7 @@ CLI: python tools/WorktreeBroker/commit.py -m "message" [-C <checkout>] [--dry-r
      index first.
 """
 import argparse
+import json
 import msvcrt
 import os
 import re
@@ -50,6 +59,7 @@ os.environ["GIT_OPTIONAL_LOCKS"] = "0"  # as in broker_state.py: looking never t
 LOCK_WAIT_SECONDS = 60
 RETRIES = 3
 BLOCKING_HOOKS = ("pre-commit", "prepare-commit-msg", "commit-msg")
+STAGED_DELETION_CHOICES = ("keep", "refuse")
 
 
 def _git(root, *args, env=None, check=True, input=None, timeout=300):
@@ -165,6 +175,81 @@ def _staged_deletions(root, paths):
                *paths).stdout
     fields = out.split("\0")
     return [fields[i + 1] for i in range(0, len(fields) - 1, 2) if fields[i] == "D"]
+
+
+def _staged_deletion_choice():
+    """project.json `commit.staged_deletion`: what to do with a named file staged as deleted but still on disk."""
+    import broker_state
+
+    choice = broker_state.PROJECT.get("commit", {}).get("staged_deletion", "keep")
+    if choice not in STAGED_DELETION_CHOICES:
+        raise ValueError(f"project.json commit.staged_deletion is {choice!r}; use one of "
+                         f"{', '.join(STAGED_DELETION_CHOICES)}.")
+    return choice
+
+
+def _pending_file(root):
+    return Path(_out(root, "rev-parse", "--path-format=absolute", "--git-path", "worktree-broker-refresh.json"))
+
+
+def _load_pending(root):
+    """{path: its index entries before the commit} for commits whose shared index refresh isn't known to be done."""
+    try:
+        pending = json.loads(_pending_file(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return pending if isinstance(pending, dict) else {}
+
+
+def _save_pending(root, pending):
+    """Never raises: losing this record must not fail a commit."""
+    path = _pending_file(root)
+    try:
+        if not pending:
+            path.unlink(missing_ok=True)
+            return
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(pending), encoding="utf-8")
+        os.replace(temporary, path)
+    except OSError:
+        pass
+
+
+def _index_entries(root):
+    """{path: ["<mode> <object> <stage>", ...]} of the shared index."""
+    entries = {}
+    for row in _git(root, "ls-files", "-s", "-z").stdout.split("\0"):
+        if row:
+            entry, name = row.split("\t", 1)
+            entries.setdefault(name, []).append(entry)
+    return entries
+
+
+def _stale(root):
+    """The pending paths whose index entry is still the one from before their commit. One that changed since was
+    refreshed or staged by someone, and must not be reset."""
+    pending = _load_pending(root)
+    if not pending:
+        return {}
+    entries = _index_entries(root)
+    return {path: old for path, old in pending.items() if entries.get(path, []) == old}
+
+
+def _repair_index(root):
+    """Redo refreshes that earlier commits could not do. Returns the paths that are still stale."""
+    if not _load_pending(root):
+        return set()
+    with CheckoutLock(root):
+        stale = _stale(root)
+        for attempt in range(4 if stale else 0):
+            if attempt:
+                time.sleep(0.25)
+            if _git(root, "--literal-pathspecs", "reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul", "HEAD",
+                    input="\0".join(stale), check=False).returncode == 0:
+                stale = {}
+                break
+        _save_pending(root, stale)
+    return set(stale)
 
 
 def _patch_paths(root, patch):
@@ -293,24 +378,29 @@ def commit(root, paths, message, dry_run=False, untrack=(), patch=None, include_
     paths, case_resolved = _match_case(root, paths)
     untrack, untrack_resolved = _match_case(root, untrack)
     case_resolved.update(untrack_resolved)
-    # A named path staged as deleted in the shared index is committed as a deletion (files kept), not re-added.
-    staged_deletions = [p for p in _staged_deletions(root, paths) if p not in untrack]
-    # Only a path named exactly is taken as a removal: a deletion staged somewhere under a named folder may be another
-    # chat's, so name it (or --untrack it) to commit it.
-    named = {_relative(root, p).casefold() for p in paths}
-    hidden = [p for p in staged_deletions if p.casefold() not in named]
-    if hidden:
-        raise RuntimeError("Staged as deleted under a folder you named, but not named itself: " + ", ".join(hidden)
-                           + ". Name each removal (or pass --untrack) to commit it, or unstage it with git first.")
-    if staged_deletions:
-        untrack = [*untrack, *staged_deletions]
-        paths = [p for p in paths if _relative(root, p) not in staged_deletions]
+    on_staged_deletion = _staged_deletion_choice()
     branch = _out(root, "symbolic-ref", "-q", "--short", "HEAD", check=False)
     if not branch:
         raise RuntimeError("HEAD is detached; switch to a branch first.")
     if _git(root, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False).returncode == 0:
         raise RuntimeError("A merge is in progress in this checkout; finish it with git first.")
     _check_hooks(root)
+    stale = set(_stale(root)) if dry_run else _repair_index(root)
+    untracked = {_relative(root, p) for p in untrack}
+    staged_deletions = [p for p in _staged_deletions(root, paths) if p not in untracked and p not in stale]
+    # A deletion staged somewhere under a named folder may be another chat's: it is only touched when named itself.
+    named = {_relative(root, p).casefold() for p in paths}
+    hidden = [p for p in staged_deletions if p.casefold() not in named]
+    if hidden:
+        raise RuntimeError("Staged as deleted under a folder you named, but not named itself: " + ", ".join(hidden)
+                           + ". To commit one as it is on disk (or its removal, if it is gone from disk), name it too. "
+                             "To stop tracking one and keep the file, pass --untrack (commit_paths: untrack).")
+    # Still on disk: never taken as a removal (see the top of this file).
+    kept = [p for p in staged_deletions if os.path.lexists(root / p)]
+    if kept and on_staged_deletion == "refuse":
+        raise RuntimeError("Staged as deleted but still on disk: " + ", ".join(kept) + ". To stop tracking these and keep "
+                           "the files, pass --untrack (commit_paths: untrack). To keep them in git, unstage the deletion "
+                           "first: git reset -q HEAD -- <paths>. (project.json commit.staged_deletion is \"refuse\".)")
     if (not include_others or patch) and me is None:
         import edit_owners
 
@@ -318,15 +408,26 @@ def commit(root, paths, message, dry_run=False, untrack=(), patch=None, include_
     ambiguous = [] if include_others else _guard(root, paths, me)
     patched = _patch_paths(root, patch) if patch else []
     with CheckoutLock(root):
+        pending = _load_pending(root)
         for attempt in range(RETRIES):
             head = _out(root, "rev-parse", "HEAD")
             new, files = _build(root, head, paths, message, untrack, patch)
+            kept = [p for p in kept if f"D\t{p}" not in files.splitlines()]  # a file replaced by a folder is gone
+            kept_note = {"kept_tracked": kept, "note": (
+                "Staged as deleted in the shared index but still on disk, so they stay in git as they are on disk: "
+                + ", ".join(kept) + ". If removing them was meant, commit again with --untrack (commit_paths: untrack); "
+                "the files stay on disk.")} if kept else {}
             if new is None:
-                return {"committed": False, "reason": "None of these paths differ from HEAD.", "paths": [*paths, *patched]}
+                return {"committed": False, "reason": "None of these paths differ from HEAD.",
+                        "paths": [*paths, *patched], **kept_note}
             if dry_run:
                 return {"committed": False, "dry_run": True, "branch": branch, "files": files.splitlines(),
-                        **({"staged_deletions": staged_deletions} if staged_deletions else {}),
+                        **kept_note,
                         **({"case_resolved": case_resolved} if case_resolved else {})}
+            # Recorded before HEAD moves, so a refresh that fails or never runs is redone by the next commit.
+            changed = [p for p in _git(root, "diff", "--name-only", "-z", "--no-renames", head, new).stdout.split("\0") if p]
+            entries = _index_entries(root)
+            _save_pending(root, {**pending, **{p: entries.get(p, []) for p in changed}})
             swap = _git(root, "update-ref", "-m", f"commit (broker): {message.splitlines()[0][:80]}", "HEAD", new, head,
                         check=False)
             if swap.returncode == 0:
@@ -338,6 +439,7 @@ def commit(root, paths, message, dry_run=False, untrack=(), patch=None, include_
                 break
             time.sleep(0.3)  # another commit landed in between: rebuild on the new HEAD
         else:
+            _save_pending(root, pending)
             raise RuntimeError("HEAD kept moving while committing (another chat committing); nothing was committed. Retry.")
         # Refresh only the committed paths in the shared index; another chat's staged files stay staged.
         refreshed = True
@@ -347,13 +449,15 @@ def commit(root, paths, message, dry_run=False, untrack=(), patch=None, include_
             time.sleep(0.25)  # index.lock held by another git command
         else:
             refreshed = False
+        if refreshed:
+            _save_pending(root, {p: old for p, old in pending.items() if p not in changed})
         if (_hooks_dir(root) / "post-commit").is_file():
             _git(root, "hook", "run", "post-commit", check=False)
     result = {"committed": True, "commit": new[:10], "branch": branch, "files": files.splitlines(),
               "subject": message.splitlines()[0]}
     if not refreshed:
-        result["warning"] = ("The shared index was busy, so it may still show these files as changed: run "
-                             f"git reset -q HEAD -- <paths> once it is free.")
+        result["warning"] = ("The shared index was busy, so it may still show these files as changed. The "
+                             "next commit made with this tool repairs it.")
     left = _changed(root, paths) if paths else []
     if left:
         result["still_changed"] = left  # edited again while committing
@@ -363,10 +467,7 @@ def commit(root, paths, message, dry_run=False, untrack=(), patch=None, include_
         result["included_others"] = True
     if case_resolved:
         result["case_resolved"] = case_resolved
-    if staged_deletions:
-        result["staged_deletions"] = staged_deletions
-        result["note"] = ("These paths were staged as deleted in the shared index, so the commit deletes them from git "
-                          "and keeps the files on disk (like --untrack): " + ", ".join(staged_deletions))
+    result.update(kept_note)
     if ambiguous:
         import edit_owners
 
@@ -390,7 +491,6 @@ def main():
         message = sys.stdin.read() if args.message_file == "-" else Path(args.message_file).read_text(encoding="utf-8")
     else:
         message = args.message or ""
-    import json
     # Paths on the command line are relative to where it was run, like git's own.
     paths = [os.path.abspath(p) for p in args.paths]
     untrack = [os.path.abspath(p) for p in args.untrack]

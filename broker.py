@@ -449,6 +449,9 @@ def commit_tools():
                                               "chat edited since its last commit is refused, naming that chat."},
                      "message": {"type": "string"},
                      "dry_run": {"type": "boolean"},
+                     "untrack": {"type": "array", "items": {"type": "string"},
+                                 "description": "Files to stop tracking but keep on disk (git rm --cached). "
+                                                "paths may then be empty."},
                      "patch": {"type": "string", "description": "Absolute path of a patch (git diff output) whose hunks "
                                                                 "are committed exactly; for a file another chat also edited. "
                                                                 "paths may then be empty."},
@@ -682,7 +685,8 @@ def create_source_server(root, route):
             return await asyncio.to_thread(compile_report)
         if name == "commit_paths":
             return await asyncio.to_thread(commit_tool.commit, root, arguments["paths"], arguments["message"],
-                                           arguments.get("dry_run", False), (), arguments.get("patch"),
+                                           arguments.get("dry_run", False), arguments.get("untrack", ()),
+                                           arguments.get("patch"),
                                            arguments.get("include_others", False))
         if name in VERIFY_TOOLS:
             result = await call_verify_tool(name, arguments, root)
@@ -918,7 +922,8 @@ def create_editor_server(upstream, root, route):
             return await asyncio.to_thread(compile_report)
         if name == "commit_paths":
             return await asyncio.to_thread(commit_tool.commit, root, arguments["paths"], arguments["message"],
-                                           arguments.get("dry_run", False), (), arguments.get("patch"),
+                                           arguments.get("dry_run", False), arguments.get("untrack", ()),
+                                           arguments.get("patch"),
                                            arguments.get("include_others", False))
         if name in VERIFY_TOOLS:
             return await call_verify_tool(name, arguments, root)

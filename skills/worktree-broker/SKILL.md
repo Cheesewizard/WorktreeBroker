@@ -66,8 +66,11 @@ command"), but not `.meta` files or Unity's `Library/`, `ProjectSettings/` and s
 edits, edits made by background commands that finished after their call returned, or other programs' writes, so check a
 shared file's diff for lines you didn't write before committing it whole.
 
-Paths are matched to git's spelling (`case_resolved`), and a path staged as deleted in the shared index (`git rm
---cached`) is committed as a deletion with the files kept (`staged_deletions`).
+Paths are matched to git's spelling (`case_resolved`). To stop tracking a file but keep it on disk, pass `--untrack <path>`
+(`commit_paths`: `untrack`). A file staged as deleted but still on disk is never removed without it: by default it is
+committed as it is on disk (`kept_tracked`; tell the user, and use `--untrack` if they meant to remove it). If the project
+sets `commit.staged_deletion` to `"refuse"`, the commit is refused instead: use `--untrack` only when the user wants the
+file out of git, otherwise unstage the deletion (`git reset -q HEAD -- <path>`) and commit again.
 
 ## Submodules
 

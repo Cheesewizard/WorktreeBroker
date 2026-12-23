@@ -257,7 +257,7 @@ def test_an_esc_interrupt_is_seen_and_a_mid_turn_message_is_not(tmp_path):
 
 # --- Staged deletions, path casing, -U0 patches, patch commits (commit.py, edit_owners.py) ----------------------------
 
-def test_a_path_staged_as_deleted_is_committed_as_a_deletion_and_kept(repo, tmp_path):
+def test_a_path_staged_as_deleted_stays_in_git_unless_untracked(repo, tmp_path):
     (repo / "local.json").write_text("{}", encoding="utf-8")
     tool = tmp_path / "Sub"
     tool.mkdir()
@@ -269,9 +269,13 @@ def test_a_path_staged_as_deleted_is_committed_as_a_deletion_and_kept(repo, tmp_
     git(repo, "add", "local.json")
     git(repo, "commit", "-q", "-m", "track")
     git(repo, "rm", "-q", "--cached", "local.json", "tools/Sub")  # the user's staged deletions; files stay on disk
-    result = commit.commit(repo, ["local.json", "tools/Sub", ".gitmodules"], "drop them", me=None)
-    assert result["committed"] and sorted(result["staged_deletions"]) == ["local.json", "tools/Sub"]
-    assert "keeps the files on disk" in result["note"]
+    (repo / "local.json").write_text("{1}", encoding="utf-8")
+    result = commit.commit(repo, ["local.json", "tools/Sub"], "edit", me=None)
+    assert result["committed"] and sorted(result["kept_tracked"]) == ["local.json", "tools/Sub"]
+    assert "--untrack" in result["note"] and result["files"] == ["M\tlocal.json"]
+    assert {"local.json", "tools/Sub"} <= set(git(repo, "ls-tree", "-r", "--name-only", "HEAD").split())
+    result = commit.commit(repo, [], "drop them", untrack=["local.json", "tools/Sub"], me=None)
+    assert result["committed"] and "kept_tracked" not in result
     tree = git(repo, "ls-tree", "-r", "--name-only", "HEAD").split()
     assert "local.json" not in tree and "tools/Sub" not in tree
     assert (repo / "local.json").is_file() and (repo / "tools" / "Sub" / "x.py").is_file()
@@ -428,7 +432,74 @@ def test_a_deletion_staged_under_a_named_folder_is_refused(repo):
         commit.commit(repo, ["Docs"], "my docs", me=None)
     assert "Docs/b.md" not in git(repo, "ls-files").split()  # their staged deletion is untouched
     result = commit.commit(repo, ["Docs/a.md", "Docs/b.md"], "named", me=None)
-    assert result["committed"] and result["staged_deletions"] == ["Docs/b.md"]
+    assert result["committed"] and result["kept_tracked"] == ["Docs/b.md"]
+    assert "Docs/b.md" in git(repo, "ls-tree", "-r", "--name-only", "HEAD").split()
+
+
+def test_a_staged_deletion_gone_from_disk_is_committed(repo):
+    git(repo, "rm", "-q", "Assets/A.cs")
+    result = commit.commit(repo, ["Assets/A.cs"], "gone", me=None)
+    assert result["files"] == ["D\tAssets/A.cs"] and "kept_tracked" not in result
+
+
+def test_staged_deletion_can_be_set_to_refuse(repo, monkeypatch):
+    monkeypatch.setitem(broker_state.PROJECT, "commit", {"staged_deletion": "refuse"})
+    head = git(repo, "rev-parse", "HEAD")
+    git(repo, "rm", "-q", "--cached", "Assets/A.cs")
+    with pytest.raises(RuntimeError, match="--untrack"):
+        commit.commit(repo, ["Assets/A.cs"], "edit", me=None)
+    assert git(repo, "rev-parse", "HEAD") == head
+    # Naming the folder and untracking the file inside it is explicit enough (absolute, as the command line passes it).
+    result = commit.commit(repo, ["Assets"], "drop", untrack=[str(repo / "Assets" / "A.cs")], me=None)
+    assert result["files"] == ["D\tAssets/A.cs"] and (repo / "Assets" / "A.cs").is_file()
+    monkeypatch.setitem(broker_state.PROJECT, "commit", {"staged_deletion": "ask"})
+    with pytest.raises(ValueError, match="keep, refuse"):
+        commit.commit(repo, ["Assets/A.cs"], "typo", me=None)
+
+
+def _commit_with_a_busy_index(repo, monkeypatch, *names):
+    """A commit whose shared index refresh fails, as when another git command holds index.lock."""
+    lock = repo / ".git" / "index.lock"
+    lock.touch()
+    with monkeypatch.context() as patched:
+        patched.setattr(commit.time, "sleep", lambda _: None)
+        result = commit.commit(repo, list(names), "add", me=ME)
+    lock.unlink()
+    assert result["committed"] and "warning" in result
+
+
+@pytest.mark.parametrize("choice", commit.STAGED_DELETION_CHOICES)
+def test_a_failed_index_refresh_is_redone_by_the_next_commit(repo, monkeypatch, choice):
+    monkeypatch.setitem(broker_state.PROJECT, "commit", {"staged_deletion": choice})
+    name = "Assets/n\u00e9w [1].txt"
+    (repo / name).write_text("1", encoding="utf-8")
+    _commit_with_a_busy_index(repo, monkeypatch, name)
+    assert git(repo, "diff", "--cached", "--name-status").startswith("D")  # what used to become a removal
+    (repo / "Assets" / "A.cs").write_text("class B {}\n", encoding="utf-8")
+    assert commit.commit(repo, ["Assets"], "dry", dry_run=True, me=ME)["files"] == ["M\tAssets/A.cs"]
+    assert commit.commit(repo, ["Assets"], "edit", me=ME)["files"] == ["M\tAssets/A.cs"]
+    assert git(repo, "status", "--porcelain") == ""
+    assert not (repo / ".git" / "worktree-broker-refresh.json").exists()
+
+
+def test_redoing_a_refresh_leaves_what_was_staged_since(repo, monkeypatch):
+    for name in ("one.txt", "two.txt"):
+        (repo / name).write_text("1", encoding="utf-8")
+    _commit_with_a_busy_index(repo, monkeypatch, "one.txt", "two.txt")
+    (repo / "one.txt").write_text("2", encoding="utf-8")
+    git(repo, "add", "one.txt")  # another chat stages its edit before the next commit
+    (repo / "Assets" / "A.cs").write_text("class B {}\n", encoding="utf-8")
+    assert commit.commit(repo, ["Assets/A.cs"], "edit", me=ME)["committed"]
+    assert git(repo, "status", "--porcelain") == "M  one.txt"
+
+
+def test_commit_paths_passes_untrack_on():
+    import inspect
+
+    import broker
+
+    assert "untrack" in broker.commit_tools()[0].inputSchema["properties"]
+    assert inspect.getsource(broker).count('arguments.get("untrack", ())') == 2
 
 # --- install.py claude-hooks keeps other hooks ------------------------------------------------------------------------
 

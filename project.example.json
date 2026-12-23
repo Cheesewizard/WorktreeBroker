@@ -92,5 +92,8 @@
   "builds": {
     "keep": 5
   },
+  "commit": {
+    "staged_deletion": "keep"
+  },
   "lease_idle_minutes": 5
 }
