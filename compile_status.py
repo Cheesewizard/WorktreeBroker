@@ -33,11 +33,15 @@ def read_status():
 TRIM_MARK = HERE / ".sessions" / "edits.trimmed"  # the log's size after the last trim
 KEEP_NEWEST = 2000  # rows always kept when trimming
 LOCK_WAIT_SECONDS = 3
+TRIM_SECONDS = 6
 
 
 class _EditLogLock:
     """One writer of the edit log at a time across processes (hooks run concurrently). If the lock can't be had within
     LOCK_WAIT_SECONDS, `held` is False: an append goes ahead anyway (losing a row is worse), a trim is skipped."""
+
+    def __init__(self, wait=LOCK_WAIT_SECONDS):
+        self.wait = wait
 
     def __enter__(self):
         self.handle, self.held = None, False
@@ -45,7 +49,7 @@ class _EditLogLock:
             import msvcrt
 
             self.handle = open(EDITS.with_suffix(".lock"), "a+b")
-            deadline = time.time() + LOCK_WAIT_SECONDS
+            deadline = time.time() + self.wait
             while True:
                 self.handle.seek(0)
                 try:
@@ -74,24 +78,29 @@ class _EditLogLock:
                 self.handle.close()
 
 
-def _still_needed(rows):
+def _still_needed(rows, deadline):
     """The rows the commit guard may still need: an edit with a chat that no whole-file commit has cleared yet
     (edit_owners.py). One `git log` per worktree over the time the rows span. A worktree git can't answer for keeps
-    all its rows."""
+    all its rows, and so does whatever isn't looked at before `deadline`. Rows of commands whose edits are unknown
+    (shell_edits.py) have no file and are kept for UNKNOWN_SECONDS."""
     import subprocess
-    from edit_owners import patch_commits
+    from edit_owners import UNKNOWN_SECONDS, patch_commits
 
     patches = patch_commits()
     by_worktree, keep = {}, []
     for row in rows:
-        if row.get("chat"):
+        if row.get("unknown"):
+            if time.time() - row.get("time", 0) < UNKNOWN_SECONDS:
+                keep.append(row)
+        elif row.get("chat"):
             by_worktree.setdefault(row.get("worktree"), []).append(row)
     for worktree, items in by_worktree.items():
         oldest = min(item.get("time", 0) for item in items)
         try:
             out = subprocess.run(["git", "-C", str(worktree), "-c", "core.quotepath=off", "log", f"--since=@{int(oldest) - 1}",
                                   "--format=%x01%H %ct", "--name-only"], capture_output=True, text=True, encoding="utf-8",
-                                 errors="replace", timeout=5, stdin=subprocess.DEVNULL,
+                                 errors="replace", timeout=max(0.1, min(5, deadline - time.time())),
+                                 stdin=subprocess.DEVNULL,
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             if out.returncode != 0:
                 raise OSError(out.stderr)
@@ -114,6 +123,9 @@ def _still_needed(rows):
                 if patch is None or key not in patch["files"]:
                     cleared[key] = max(cleared.get(key, 0.0), stamp)
         for item in items:
+            if time.time() >= deadline:
+                keep.append(item)
+                continue
             try:
                 key = Path(item["file"]).resolve().relative_to(root).as_posix().casefold()
             except Exception:  # noqa: BLE001 - outside the worktree or unreadable: keep it
@@ -124,10 +136,12 @@ def _still_needed(rows):
     return keep
 
 
-def _trim():
+def _trim(deadline):
     """Shrink the log (under the lock): keep the newest KEEP_NEWEST rows and any older row the guard still needs.
-    Atomic replace, so a reader never sees half a file."""
-    lines = EDITS.read_text(encoding="utf-8").splitlines()
+    Atomic replace, so a reader never sees half a file. Rows that a hook which couldn't get the lock appended meanwhile
+    are carried over."""
+    content = EDITS.read_bytes()
+    lines = content.decode("utf-8").splitlines()
     older, newest = lines[:-KEEP_NEWEST], lines[-KEEP_NEWEST:]
     rows = []
     for line in older:
@@ -135,10 +149,10 @@ def _trim():
             rows.append((line, json.loads(line)))
         except ValueError:
             continue
-    needed = {id(row) for row in _still_needed([row for _, row in rows])}
+    needed = {id(row) for row in _still_needed([row for _, row in rows], deadline)}
     kept = [line for line, row in rows if id(row) in needed] + newest
     temporary = EDITS.with_suffix(".trim")
-    temporary.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    temporary.write_bytes(("\n".join(kept) + "\n").encode("utf-8") + EDITS.read_bytes()[len(content):])
     for _ in range(10):
         try:
             os.replace(temporary, EDITS)
@@ -151,15 +165,34 @@ def _trim():
     TRIM_MARK.write_text(str(EDITS.stat().st_size), encoding="utf-8")
 
 
-def record_edit(session_id, source, worktree, file_path, chat=None, via=None, since=None):
-    """Append one edit (hook side). Never raises. chat: the editing chat's identity (edit_owners.chat_identity).
-    since: for a shell command's edit, when the command started (shell_edits.py), so overlapping commands are seen."""
+def record_edit(session_id, source, worktree, file_path, chat=None, via=None, since=None, deadline=None):
+    """Append one edit (hook side), see record_edits. Never raises."""
+    record_edits(session_id, source, worktree, [file_path], chat, via, since, deadline)
+
+
+def record_edits(session_id, source, worktree, files, chat=None, via=None, since=None, deadline=None):
+    """Append the edits of one tool call (hook side) in one write under one lock. Never raises; returns whether they
+    were written. chat: the editing chat's identity (edit_owners.chat_identity). since: for a shell command's edit, when
+    the command started (shell_edits.py), so overlapping commands are seen."""
+    common = {"time": round(time.time(), 3), "session": session_id, "source": source, "worktree": str(worktree),
+              "chat": chat, **({"via": via} if via else {}), **({"since": round(since, 3)} if since else {})}
+    return append_rows([dict(common, file=str(file)) for file in files], deadline)
+
+
+def append_rows(rows, deadline=None):
+    """The rows go in before any trim, so a hook killed at its time limit while trimming loses nothing. `deadline`
+    (time.time()) bounds the wait for the lock and the trim; default: TRIM_SECONDS from now."""
+    if not rows:
+        return True
+    deadline = time.time() + TRIM_SECONDS if deadline is None else deadline
+    written = False
     try:
         EDITS.parent.mkdir(parents=True, exist_ok=True)
-        line = json.dumps({"time": round(time.time(), 3), "session": session_id, "source": source,
-                           "worktree": str(worktree), "file": str(file_path), "chat": chat,
-                           **({"via": via} if via else {}), **({"since": round(since, 3)} if since else {})})
-        with _EditLogLock() as lock:
+        data = "".join(json.dumps(row) + "\n" for row in rows).encode("utf-8")
+        with _EditLogLock(min(LOCK_WAIT_SECONDS, deadline - time.time())) as lock:
+            with EDITS.open("ab", buffering=0) as handle:  # one write, so rows stay whole even without the lock
+                handle.write(data)
+            written = True
             try:
                 size = EDITS.stat().st_size if EDITS.exists() else 0
                 try:
@@ -167,14 +200,13 @@ def record_edit(session_id, source, worktree, file_path, chat=None, via=None, si
                 except (OSError, ValueError):
                     last_trim = 0
                 # Rows the guard still needs are kept, so a trimmed log can stay big: trim again only once it doubles.
-                if lock.held and size > max(MAX_EDIT_LOG, 2 * last_trim):
-                    _trim()
+                if lock.held and deadline - time.time() > 1 and size > max(MAX_EDIT_LOG, 2 * last_trim):
+                    _trim(deadline)
             except Exception:  # noqa: BLE001 - a failed trim only leaves the log longer
                 pass
-            with EDITS.open("a", encoding="utf-8") as handle:
-                handle.write(line + "\n")
     except Exception:  # noqa: BLE001 - a hook must never fail
         pass
+    return written
 
 
 def _last_edits(root):

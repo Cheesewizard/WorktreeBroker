@@ -392,6 +392,106 @@ def test_unity_churn_is_never_attributed(repo, shell_log):
     assert [p.name for p in shell_edits.after("s3", "claude", repo, ME, tool_use_id="t")] == ["Mine.cs"]
 
 
+def test_many_shell_edits_are_written_under_one_lock(repo, shell_log, monkeypatch):
+    locks = []
+
+    class Counted(shell_log._EditLogLock):
+        def __enter__(self):
+            locks.append(1)
+            return super().__enter__()
+
+    monkeypatch.setattr(shell_log, "_EditLogLock", Counted)
+    shell_edits.before("many")
+    for number in range(300):
+        (repo / f"{number}.txt").write_text("x", encoding="utf-8")
+    assert len(shell_edits.after("many", "claude", repo, ME)) == 300
+    assert len(shell_log.EDITS.read_text(encoding="utf-8").splitlines()) == 300 and len(locks) == 1
+    assert not list(shell_edits.STAMPS.glob("*.json"))
+
+
+def test_git_only_gets_the_time_the_hook_has_left(repo, shell_log, monkeypatch):
+    given = []
+    monkeypatch.setattr(shell_edits, "changed_since", lambda root, since, timeout: given.append(timeout) or [])
+    shell_edits.before("late")
+    shell_edits.after("late", "claude", repo, ME, deadline=_time.time() + 5)
+    assert 2 < given[0] <= 5 - shell_edits.RECORD_SECONDS
+    import psutil
+
+    assert shell_edits.hook_deadline() == psutil.Process().create_time() + shell_edits.HOOK_SECONDS
+    timeouts = {item["timeout"] for entry in install._session_hooks()["PostToolUse"] for item in entry["hooks"]}
+    assert min(timeouts) > shell_edits.HOOK_SECONDS
+
+
+def _slow_git(*_, **__):
+    raise subprocess.TimeoutExpired("git", 1)
+
+
+def test_a_command_whose_edits_are_unknown_is_warned_about(repo, shell_log, monkeypatch):
+    shell_edits.before("theirs56")
+    (repo / "Assets" / "A.cs").write_text("class Theirs {}\n", encoding="utf-8")
+    with monkeypatch.context() as patched:
+        patched.setattr(shell_edits, "changed_since", _slow_git)
+        assert shell_edits.after("theirs56", "claude", repo, THEM) == []
+    assert not list(shell_edits.STAMPS.glob("*.json"))
+    old = repo / "old.txt"
+    old.write_text("x", encoding="utf-8")
+    os.utime(old, (1_000_000_000, 1_000_000_000))  # untouched since long before their command
+    names = ["Assets/A.cs", "old.txt"]
+    for warned in (commit.commit(repo, names, "dry", dry_run=True, me=ME), commit.commit(repo, names, "mine", me=ME)):
+        assert len(warned["unknown_edits"]) == 1 and "theirs56" in warned["unknown_edits"][0]
+        assert "Assets/A.cs" in warned["unknown_edits"][0] and "old.txt" not in warned["unknown_edits"][0]
+    rows = [json.loads(line) for line in shell_log.EDITS.read_text(encoding="utf-8").splitlines()]
+    head = git(repo, "rev-parse", "HEAD")
+    assert edit_owners.unknown_edits(repo, ["Assets/A.cs"], THEM, head + "~1", rows)[:1] == []  # their own command
+    monkeypatch.setattr(edit_owners, "_git_lines", lambda *_: ["\x01abc " + str(_time.time() + 9), "Assets/A.cs"])
+    assert edit_owners.unknown_edits(repo, ["Assets/A.cs"], ME, head, rows) == []  # committed whole since
+
+
+def test_a_hook_killed_while_recording_leaves_its_mark(repo, shell_log, monkeypatch):
+    def killed(*_, **__):
+        raise KeyboardInterrupt
+
+    shell_edits.before("theirs78")
+    (repo / "Assets" / "A.cs").write_text("class Theirs {}\n", encoding="utf-8")
+    with monkeypatch.context() as patched:
+        patched.setattr(shell_edits, "changed_since", killed)
+        with pytest.raises(KeyboardInterrupt):
+            shell_edits.after("theirs78", "claude", repo, THEM)
+    assert "theirs78" in commit.commit(repo, ["Assets/A.cs"], "dry", dry_run=True, me=ME)["unknown_edits"][0]
+    shell_edits.before("next", now=_time.time() + 120)  # a later command's hook moves the mark into the log
+    assert [row["session"] for row in edit_owners._edits()] == ["theirs78"] and shell_edits.unfinished() == []
+
+
+def test_edits_are_written_before_the_log_is_trimmed(tmp_path, shell_log, monkeypatch):
+    seen = []
+    monkeypatch.setattr(shell_log, "MAX_EDIT_LOG", 10)
+    monkeypatch.setattr(shell_log, "TRIM_MARK", tmp_path / "trimmed")
+    monkeypatch.setattr(shell_log, "_trim", lambda deadline: seen.append(shell_log.EDITS.read_text(encoding="utf-8")))
+    shell_log.record_edit("s", "claude", tmp_path, "a.txt", ME)
+    assert "a.txt" in seen[0]
+    shell_log.record_edit("s", "claude", tmp_path, "b.txt", ME, deadline=_time.time())  # no time left to trim
+    assert len(seen) == 1 and "b.txt" in shell_log.EDITS.read_text(encoding="utf-8")
+
+
+def test_a_trim_keeps_rows_written_meanwhile_and_recent_unknown_ones(tmp_path, shell_log, monkeypatch):
+    now = _time.time()
+    monkeypatch.setattr(shell_log, "TRIM_MARK", tmp_path / "trimmed")
+    monkeypatch.setattr(shell_log, "KEEP_NEWEST", 1)
+    rows = [{"unknown": True, "time": now - 9 * 86400, "session": "old", "chat": THEM},
+            {"unknown": True, "time": now - 60, "session": "recent", "chat": THEM}, {"session": "newest"}]
+    shell_log.EDITS.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    needed = shell_log._still_needed
+
+    def meanwhile(older, deadline):
+        with shell_log.EDITS.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"session": "meanwhile"}) + "\n")
+        return needed(older, deadline)
+
+    monkeypatch.setattr(shell_log, "_still_needed", meanwhile)
+    shell_log._trim(now + 5)
+    assert [row["session"] for row in edit_owners._edits()] == ["recent", "newest", "meanwhile"]
+
+
 def test_overlapping_shell_commands_only_warn(repo, monkeypatch):
     log = _shared_file(repo)
     now = _time.time() + 5
@@ -539,4 +639,4 @@ def test_the_edit_log_trim_keeps_rows_the_guard_needs(repo, tmp_path, monkeypatc
                                     encoding="utf-8")
     compile_status.record_edit("s", "claude", repo, repo / "Assets" / "D.cs", ME)
     rows = [json.loads(line) for line in compile_status.EDITS.read_text(encoding="utf-8").splitlines()]
-    assert [row.get("file", "").rsplit("\\", 1)[-1].rsplit("/", 1)[-1] for row in rows] == ["B.cs", "", "D.cs"]
+    assert [row.get("file", "").rsplit("\\", 1)[-1].rsplit("/", 1)[-1] for row in rows] == ["B.cs", "D.cs"]

@@ -15,7 +15,8 @@ Other chats' edits: a named file that another chat edited (Edit/Write, recorded 
 last commit is refused, naming that chat (edit_owners.py), because a whole-file commit would take its unfinished work.
 Either commit only your own hunks with --patch, or pass --include-others when taking theirs is deliberate (say so in
 the message). A commit with no chat above it (the user's own terminal) is never refused. An edit that may be either
-chat's (two shell commands changed the file at the same time) is only warned about (`ambiguous_edits`).
+chat's (two shell commands changed the file at the same time) is only warned about (`ambiguous_edits`), and so are files
+that another chat's shell command may have changed when its edits could not be recorded in time (`unknown_edits`).
 
 --patch <file> commits exactly the hunks in a patch (`git diff` output, paths relative to the repository), applied to
 the private index with `git apply --cached`; the working tree keeps everything, so the other chat's lines stay
@@ -420,12 +421,19 @@ def commit(root, paths, message, dry_run=False, untrack=(), patch=None, include_
             if new is None:
                 return {"committed": False, "reason": "None of these paths differ from HEAD.",
                         "paths": [*paths, *patched], **kept_note}
+            changed = [p for p in _git(root, "diff", "--name-only", "-z", "--no-renames", head, new).stdout.split("\0") if p]
+            unknown_note = {}
+            if not include_others:
+                import edit_owners
+
+                # A patch holds only my hunks, so its files need no warning.
+                unknown = edit_owners.unknown_edits(root, [p for p in changed if p not in patched], me, head)
+                unknown_note = {"unknown_edits": unknown} if unknown else {}
             if dry_run:
                 return {"committed": False, "dry_run": True, "branch": branch, "files": files.splitlines(),
-                        **kept_note,
+                        **kept_note, **unknown_note,
                         **({"case_resolved": case_resolved} if case_resolved else {})}
             # Recorded before HEAD moves, so a refresh that fails or never runs is redone by the next commit.
-            changed = [p for p in _git(root, "diff", "--name-only", "-z", "--no-renames", head, new).stdout.split("\0") if p]
             entries = _index_entries(root)
             _save_pending(root, {**pending, **{p: entries.get(p, []) for p in changed}})
             swap = _git(root, "update-ref", "-m", f"commit (broker): {message.splitlines()[0][:80]}", "HEAD", new, head,
@@ -468,6 +476,7 @@ def commit(root, paths, message, dry_run=False, untrack=(), patch=None, include_
     if case_resolved:
         result["case_resolved"] = case_resolved
     result.update(kept_note)
+    result.update(unknown_note)
     if ambiguous:
         import edit_owners
 

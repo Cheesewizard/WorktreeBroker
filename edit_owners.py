@@ -15,7 +15,8 @@ commit (or its own patch commit) takes them.
 
 Shell commands' edits are recorded too (shell_edits.py, `"via": "shell"`). When two chats' shell commands ran at the
 same time and both touched a file, nobody knows whose change it is: such an edit is reported as ambiguous and only
-warned about, never refused. Limits: a background command's edits, Codex chats' edits (Codex gets no tool hooks) and
+warned about, never refused. A command whose edits could not be recorded in time leaves an `"unknown"` row with its time
+window instead: `unknown_edits` names the committed files it may have changed, also only as a warning. Limits: a background command's edits, Codex chats' edits (Codex gets no tool hooks) and
 other programs' edits aren't recorded; a commit run from a plain terminal (no chat above it) is never refused.
 """
 
@@ -26,6 +27,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PATCH_COMMITS = HERE / ".sessions" / "patch-commits.jsonl"
+UNKNOWN_SECONDS = 24 * 3600  # how long a command whose edits are unknown is warned about
 LOG_DEPTH = 200  # commits per file searched for the one that cleared an edit
 
 
@@ -203,6 +205,56 @@ def foreign_edits(root, paths, me, edits=None, commit_time=None, patches=None):
             entry = dict(previous, ambiguous=entry["ambiguous"])
         found[key] = entry
     return sorted(found.values(), key=lambda item: (item["file"], item["time"] or 0))
+
+
+def unknown_edits(root, files, me, head, rows=None):
+    """Warnings, one per command of another chat whose edits could not be recorded (shell_edits.py) and that may have
+    changed some of `files` (repository-relative, about to be committed on top of `head`): the file is gone or was
+    modified after the command started, and no whole-file commit up to `head` took it since the command ended."""
+    if not me or not files:
+        return []
+    if rows is None:
+        import shell_edits
+
+        rows = [*_edits(), *shell_edits.unfinished()]
+    root = Path(root).resolve()
+    now = time.time()
+    windows = {}
+    for row in rows:
+        try:
+            if (row.get("unknown") and not same_chat(row["chat"], me) and now - row["time"] < UNKNOWN_SECONDS
+                    and Path(row["worktree"]).resolve() == root):
+                windows[(row["chat"]["pid"], row["since"], row["time"])] = row
+        except (KeyError, TypeError, OSError):
+            continue
+    if not windows:
+        return []
+    modified = {}
+    for file in files:
+        try:
+            modified[file] = (root / file).stat().st_mtime
+        except OSError:
+            modified[file] = now  # deleted: nothing says when
+    patches, committed, commit, stamp = patch_commits(), {}, "", 0.0
+    oldest = min(row["time"] for row in windows.values())
+    for line in _git_lines(root, "-c", "core.quotepath=off", "log", f"--since=@{int(oldest)}", "--format=%x01%H %ct",
+                           "--name-only", head):
+        if line.startswith("\x01"):
+            commit, _, value = line[1:].partition(" ")
+            stamp = float(value or 0)
+        elif line and line.casefold() not in patches.get(commit, {}).get("files", ()):
+            committed[line.casefold()] = max(committed.get(line.casefold(), 0.0), stamp)
+    warnings = []
+    for row in sorted(windows.values(), key=lambda item: item["time"]):
+        maybe = [file for file in files
+                 if modified[file] >= row["since"] and committed.get(file.casefold(), 0.0) <= row["time"]]
+        if maybe:
+            start, end = (time.strftime("%H:%M:%S", time.localtime(row[key])) for key in ("since", "time"))
+            who = {"claude": "Claude Code", "codex": "Codex"}.get(row.get("source"), "another chat")
+            warnings.append(f"{who} chat {str(row.get('session') or '?')[:8]} (pid {row['chat']['pid']}) ran a shell command "
+                            f"from {start} to {end} whose edits could not be recorded. It may have changed: "
+                            + ", ".join(maybe[:10]) + (f" and {len(maybe) - 10} more" if len(maybe) > 10 else ""))
+    return warnings
 
 
 def describe(conflicts):

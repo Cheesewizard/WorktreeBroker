@@ -61,6 +61,10 @@ lost: tell the user which commit holds it, and commit only what is left.
 too, so the guard couldn't tell whose change it is and let it through: check the file's diff and tell the user if lines
 that aren't yours went in.
 
+`unknown_edits` means another chat ran a shell command whose edits couldn't be recorded in time, and it may have changed
+the files listed. Run with `--dry-run` (`dry_run`) first and read those files' diffs. If lines aren't yours, commit only
+your hunks with `--patch`.
+
 The guard sees Claude Code chats' Edit/Write edits and the files their shell commands changed (it may name "a shell
 command"), but not `.meta` files or Unity's `Library/`, `ProjectSettings/` and similar churn. It doesn't see Codex chats'
 edits, edits made by background commands that finished after their call returned, or other programs' writes, so check a

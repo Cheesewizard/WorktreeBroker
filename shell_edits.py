@@ -5,10 +5,17 @@ doesn't. So the session hook stamps the time before each shell command (PreToolU
 every changed file (`git status --porcelain`, ~0.3 s, in the async hook so the chat never waits) modified since that
 stamp, as an edit by this chat with `"via": "shell"` and the command's start (`"since"`).
 
+Time limit: Claude Code kills a hook after 10 s (install.py), which used to lose the command's edits without a trace.
+All steps now share one deadline, HOOK_SECONDS after the hook process started: git gets what is left minus
+RECORD_SECONDS, and all files go into the log in one write. If git doesn't answer in time, the log gets one `"unknown"`
+row with the command's window instead. The stamp is marked `"ended"` first and deleted last, so a hook that is killed
+anyway leaves a marked stamp, which counts as unknown too. commit.py warns when a file it commits may have been changed
+by another chat's unknown command (edit_owners.unknown_edits).
+
 - Stamps are keyed per tool call (the hook payload's tool_use_id), so a chat's parallel shell calls don't overwrite each
   other's start time; without an id they fall back to one stamp per session. A PostToolUse whose stamp is missing
   (its PreToolUse hadn't run yet, or never ran) records nothing rather than use an older command's stamp, and a stamp is
-  used once and then deleted.
+  used once and then deleted. A hook killed before it could mark its stamp isn't noticed.
 - Unity and tool churn is never attributed: `*.meta`, `Library/`, `Temp/`, `Logs/`, `UserSettings/`, `ProjectSettings/`
   and `Packages/packages-lock.json` change under every chat's feet when the editor imports or resolves packages.
 - A file another chat wrote with Edit/Write during the same window is left to that chat. When two chats' shell commands
@@ -38,6 +45,9 @@ SHELL_TOOLS = {"Bash", "PowerShell"}
 MARGIN_SECONDS = 2  # the async PreToolUse hook can start a moment after the command does
 STAMP_WAIT_SECONDS = 2  # ...and its stamp can land after a fast command's PostToolUse hook started
 STALE_STAMP_SECONDS = 6 * 3600  # stamps of calls that never got a PostToolUse are pruned after this
+HOOK_SECONDS = 8  # of the 10 s in install.py's hook settings, counted from the hook's process start
+RECORD_SECONDS = 2  # kept back for writing the log after git answered
+LEFT_BEHIND_SECONDS = 60  # a marked stamp this old belongs to a hook that was killed
 INTERRUPT_MARKER = "[Request interrupted by user"
 CHURN_FOLDERS = {"library", "temp", "logs", "usersettings", "projectsettings"}
 
@@ -51,7 +61,44 @@ def _stamp_path(session, tool_use_id=None):
     return STAMPS / f"{key}.json"
 
 
+def hook_deadline():
+    """When this hook process must be done. Counted from the process's start: Python's own start-up is on the clock."""
+    try:
+        import psutil
+
+        started = psutil.Process().create_time()
+    except Exception:  # noqa: BLE001 - only makes the budget a little generous
+        started = time.time()
+    return started + HOOK_SECONDS
+
+
+def _marked_stamps():
+    """[(path, unknown row)] of the stamps whose command ended but whose edits aren't in the log (yet)."""
+    found = []
+    try:
+        for path in STAMPS.glob("*.json"):
+            try:
+                row = json.loads(path.read_text(encoding="utf-8"))
+                if row.get("unknown") and row.get("chat"):
+                    found.append((path, row))
+            except (OSError, ValueError, AttributeError):
+                continue
+    except OSError:
+        pass
+    return found
+
+
+def unfinished():
+    """Unknown rows of commands whose hook is still recording, or was killed while it did."""
+    return [row for _, row in _marked_stamps()]
+
+
 def _prune(now):
+    from compile_status import append_rows
+
+    for path, row in _marked_stamps():
+        if now - row.get("time", now) > LEFT_BEHIND_SECONDS and append_rows([row]):
+            path.unlink(missing_ok=True)
     try:
         for stamp in STAMPS.glob("*.json"):
             try:
@@ -70,7 +117,7 @@ def before(session, now=None, tool_use_id=None):
 
 
 def _take_stamp(session, tool_use_id, wait):
-    """The start time this command's PreToolUse stamped, consumed (deleted); None if there is none."""
+    """(start time this command's PreToolUse stamped, stamp path); (None, path) if there is none. after() deletes it."""
     path = _stamp_path(session, tool_use_id)
     deadline = time.time() + wait
     while True:
@@ -79,13 +126,9 @@ def _take_stamp(session, tool_use_id, wait):
             break
         except (OSError, ValueError, KeyError, TypeError):
             if time.time() >= deadline:
-                return None
+                return None, path
             time.sleep(0.1)
-    try:
-        path.unlink()
-    except OSError:
-        pass
-    return started
+    return started, path
 
 
 def is_tool_churn(relative):
@@ -103,11 +146,11 @@ def is_tool_churn(relative):
     return False
 
 
-def changed_since(root, since):
+def changed_since(root, since, timeout=8):
     """Files in root (git status: modified, added, untracked) whose modification time is at or after `since`, minus
-    Unity/tool churn (is_tool_churn)."""
+    Unity/tool churn (is_tool_churn). Raises when git fails or takes longer than `timeout`."""
     out = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "-uall", "-z"], capture_output=True, text=True,
-                         encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=8,
+                         encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=timeout, check=True,
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
     files, entries, skip = [], out.split("\0"), False
     for entry in entries:
@@ -129,24 +172,41 @@ def changed_since(root, since):
     return files
 
 
-def after(session, source, root, chat, now=None, tool_use_id=None, wait=STAMP_WAIT_SECONDS):
-    """Record the files this shell command changed as this chat's edits. Returns them."""
-    from compile_status import EDITS, record_edit
+def after(session, source, root, chat, tool_use_id=None, wait=STAMP_WAIT_SECONDS, deadline=None):
+    """Record the files this shell command changed as this chat's edits. Returns them. deadline: hook_deadline()."""
+    from compile_status import EDITS, append_rows, record_edits
     from edit_owners import same_chat
 
-    stamp = _take_stamp(session, tool_use_id, wait)
+    ended = time.time()
+    deadline = ended + HOOK_SECONDS if deadline is None else deadline
+    stamp, stamp_path = _take_stamp(session, tool_use_id, wait)
     if stamp is None:
         return []  # no stamp for this call: don't guess with another command's
     started = stamp - MARGIN_SECONDS
-    files = changed_since(root, started)
+    unknown = {"unknown": True, "time": round(ended, 3), "since": round(started, 3), "session": session,
+               "source": source, "worktree": str(root), "chat": chat, "via": "shell"}
+    try:
+        write_json(stamp_path, unknown)  # from here on, a killed hook leaves its mark
+    except OSError:
+        pass
+    try:
+        files = changed_since(root, started, timeout=max(0.1, deadline - RECORD_SECONDS - time.time()))
+    except (OSError, subprocess.SubprocessError):
+        if not chat or append_rows([unknown], deadline):
+            stamp_path.unlink(missing_ok=True)
+        return []
     # A file another chat wrote inside this window is theirs, not this command's: with Edit/Write, or with a shell
     # command that started and finished while this one ran (a long test run must not claim a short script's edit).
     # Only commands that merely overlap this one stay unresolved (edit_owners reports those as ambiguous).
     theirs = set()
     try:
-        for line in EDITS.read_text(encoding="utf-8").splitlines()[-500:]:
+        for line in reversed(EDITS.read_text(encoding="utf-8").splitlines()):
             try:
                 row = json.loads(line)
+                if row.get("unknown"):
+                    continue  # names no file, and may have been written late
+                if row.get("time", 0) < started - LEFT_BEHIND_SECONDS:
+                    break  # rows are in time order, give or take a few seconds
                 if (row.get("time", 0) >= started and row.get("chat") and not same_chat(row["chat"], chat)
                         and (row.get("via") != "shell" or (row.get("since") or 0) >= started)):
                     theirs.add(os.path.normcase(str(Path(row["file"]).resolve())))
@@ -155,8 +215,8 @@ def after(session, source, root, chat, now=None, tool_use_id=None, wait=STAMP_WA
     except OSError:
         pass
     mine = [file for file in files if os.path.normcase(str(file)) not in theirs]
-    for file in mine:
-        record_edit(session, source, root, file, chat, via="shell", since=started)
+    if record_edits(session, source, root, mine, chat, via="shell", since=started, deadline=deadline):
+        stamp_path.unlink(missing_ok=True)
     return mine
 
 

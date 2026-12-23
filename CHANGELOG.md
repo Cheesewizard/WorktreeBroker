@@ -13,6 +13,9 @@ Worktree Broker for Unity.
   next commit naming that file deleted it. Failed refreshes are now redone by the next commit, and a file still on disk
   is only removed with `--untrack` (new in `commit_paths`: `untrack`). For a file staged as deleted but still on disk,
   `commit.staged_deletion` in `project.json` chooses `"keep"` (default: commit it as it is and say so) or `"refuse"`.
+- Fixed shell commands' edits getting lost when the hook ran into its 10 s limit: its steps share an 8 s budget, all
+  files are logged in one write, and before the log is trimmed. If that still isn't enough, the commit guard now warns
+  which files such a command may have changed (`unknown_edits`).
 
 ## 0.2.0 (2026-12-05)
 

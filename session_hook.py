@@ -49,9 +49,10 @@ def main():
             return
         if event == "PostToolUse" and payload.get("tool_name") in {"Bash", "PowerShell"}:
             from edit_owners import chat_identity
-            from shell_edits import after
+            from shell_edits import after, hook_deadline
 
-            after(payload.get("session_id"), args.source, root, chat_identity(), tool_use_id=payload.get("tool_use_id"))
+            after(payload.get("session_id"), args.source, root, chat_identity(), tool_use_id=payload.get("tool_use_id"),
+                  deadline=hook_deadline())
             return
         if event == "UserPromptSubmit" and _interrupted(payload, root):
             # Esc ends a turn with no hook; free what it held before the new turn starts (shell_edits.py).
@@ -66,8 +67,10 @@ def main():
             if file_path:
                 from compile_status import record_edit
                 from edit_owners import chat_identity
+                from shell_edits import hook_deadline
 
-                record_edit(payload.get("session_id"), args.source, root, Path(file_path).resolve(), chat_identity())
+                record_edit(payload.get("session_id"), args.source, root, Path(file_path).resolve(), chat_identity(),
+                            deadline=hook_deadline())
             return
         record_session(payload, root, args.source)
         if payload.get("hook_event_name") in {"Stop", "Interrupt", "SessionEnd"}:

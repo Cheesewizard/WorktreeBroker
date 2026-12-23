@@ -146,10 +146,16 @@ churn is never attributed: `*.meta`, `Library/`, `Temp/`, `Logs/`, `UserSettings
 changed it, nobody can tell whose change it is: the commit goes ahead and the result lists it under `ambiguous_edits`
 as a warning.
 
+Claude Code kills a hook after 10 s, so the steps after a command share one budget of 8 s from the hook's start. If
+`git status` doesn't answer in that time, or the hook is killed while it records, the command's time window is kept
+instead of its files. For the next 24 h, a commit (and `--dry-run`) by another chat lists under `unknown_edits` the files
+that command may have changed: those modified after it started and not committed since. It's a warning, never a refusal.
+All of a command's files are written to the log at once, before any trimming.
+
 Limits: only Claude Code chats are recorded. Codex chats get lifecycle hooks only (`install_session_hooks.py` installs
 SessionStart, UserPromptSubmit, Stop, Interrupt and SessionEnd, no tool hooks), so a Codex chat's edits are never seen
-and never cause a refusal; a Codex chat's own commits are still checked against Claude Code chats' edits. Background
-commands that finish after their call returned, and other programs' writes, aren't recorded; a long command can claim a
+and never cause a refusal; a Codex chat's own commits are still checked against Claude Code chats' edits. A
+hook killed before Python has started leaves no trace. Background commands that finish after their call returned, and other programs' writes, aren't recorded; a long command can claim a
 file another program wrote meanwhile; records with no chat count as unknown; a commit with no chat above it (the user's
 own terminal) is never refused. The `worktree-broker` skill walks a chat through this.
 
