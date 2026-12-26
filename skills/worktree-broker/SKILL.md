@@ -16,6 +16,9 @@ the user what the broker said.
 
 - **Editor lease.** Take `editor_lease` only for multi-step editor work (enter Play mode, step, capture), with `minutes`
   sized to the job (1-20). `editor_release` the moment the last step returns. Single editor calls don't need a lease.
+- **Changed C#? Don't build.** `player_start` without `executable` runs the C# on disk in the last build, compiled in
+  seconds, for all of the game's code. Its `swap` lists assets changed since, which it doesn't show. Builds are for changed
+  assets, changed serialized fields and builds to hand over; a code-only development build is turned down without `reason`.
 - **Players.** Prefer `preview_start` / `player_start` over the shared editor for runtime checks. Keep the `run_id`.
   `player_stop` it when you have your evidence, on failure paths too. Pass `idle_minutes` only if your gaps between
   player calls are longer than 10 minutes. Pass `keep: true` only when the user asked to have the player left open.

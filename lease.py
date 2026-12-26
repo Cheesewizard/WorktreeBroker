@@ -45,10 +45,10 @@ def _pid_alive(pid):
 
 
 @contextmanager
-def locked_file(path):
+def locked_file(path, seconds=5):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as handle:
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + seconds
         while True:
             handle.seek(0)
             try:

@@ -211,6 +211,7 @@ Start any session by calling `worktree_capabilities`: it says which route you're
 | [The shared editor](docs/shared-editor.md) | Pinning, the lock and time limits, the editor lease, compile status, the activity log, the idle Play mode guard |
 | [Checks and git tools](docs/checks-and-git.md) | `verify` and bringing your own compile check, worktree drift, `commit_paths`, `integrate`, sync snapshots |
 | [The dashboard](docs/dashboard.md) | Pages, chat states, the editor line, machine headroom, the Usage page |
+| [Code swap](docs/code-swap.md) | Running changed C# in the last build, in seconds, and which builds are turned down |
 | [Players](docs/players.md) | The player route (`bot_start`, `bot_status`, `preview_patch`), and driving a development build through Unity Pipeline (`player_start`, `player_command`, presets) |
 | [Player builds](docs/builds.md) | The build queue: `build_player`, `build_status`, `build_list`, `build_withdraw`, and the project's `[BuildHandler]` hook |
 | [Reference](docs/reference.md) | Token cost, tool annotations, troubleshooting, every file |

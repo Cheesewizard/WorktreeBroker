@@ -10,6 +10,9 @@ beyond the newest 500 are deleted.
 
 ### New
 
+- **Code swap** (`docs/code-swap.md`): `player_start` without `executable` runs the C# on disk in the last development build,
+  compiled in seconds without Unity's editor, and `preview_start` does the same with its cached preview. Development builds
+  that only C# asks for are turned down unless `reason` is given. On when `project.json` has a `code_swap` section.
 - `preview_start` and `build_status` say what a build holds: its commit, how many unsaved changes it included, and which
   files under `Assets` and `Packages` have changed since (`contents`). Works for existing builds; the Unity package is
   unchanged.

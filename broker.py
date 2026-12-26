@@ -27,6 +27,7 @@ from mcp.shared.exceptions import McpError
 import worktree_sync
 import activity
 import capture_view
+import code_swap
 import code_version
 import editor_holder
 import lease
@@ -219,7 +220,8 @@ def capabilities(root, route):
         verification[kind] = (
             "For runtime tests, start with preview_start, then use player_command and player_capture with its run_id. "
             "Players run in parallel without an editor lease. A cached preview may be older than your edits. "
-            "Use preview_start(refresh=true) to queue Main's saved changes for a fresh build. "
+            "To test changed C#, use player_start without `executable`: it runs the code on disk in the last build within seconds. "
+            "Queue a build (build_player, preview_start refresh=true) only when assets changed. "
             "Reserve the editor lease for editor-only work. " + verification[kind]
         )
     return {
@@ -439,6 +441,8 @@ INSTRUCTIONS = """Worktree Broker: several AI chats share this checkout, one Uni
 - Hold things only while you use them. editor_lease only for multi-step editor work, editor_release the moment it is
   done. Prefer preview_start/player_start for runtime checks; player_stop when you have your evidence. When your turn
   ends the broker ends your lease and stops your players; pass keep=true only if the user wants a player left open.
+- Changed C#? player_start without `executable` runs it in the last build within seconds. Don't queue a build for code;
+  build_player is for changed assets, and turns code-only development builds down.
 - "Main editor is leased by X": use preview_start, or wait (it ends at X's turn end, expiry or idle limit).
   "stopped automatically" on a player: start a new one. Another chat's compile errors: don't fix them unasked.
 - Commit with commit_paths (or commit.py) naming only your files; ask the user first; never push unasked. If it refuses
@@ -476,8 +480,10 @@ def build_tools():
              "Queue a player build in Main Unity (docs/builds.md). Each request is its own entry, so chats can't overwrite "
              "each other's; the editor builds them one at a time while idle (not in Play mode, not compiling), from the main "
              "checkout's files as they are on disk (a worktree's own edits are not included). The project's [BuildHandler] "
-             "decides how it builds. Waits up to 50 s, then returns the build_id for build_status (builds take minutes).",
-             builds.SCHEMA),
+             "decides how it builds. Waits up to 50 s, then returns the build_id for build_status (builds take minutes). For C# "
+             "changes don't build: player_start without `executable` runs them in the last build. A development build that only "
+             "C# asks for is turned down unless `reason` says what a swap can't carry.",
+             {**builds.SCHEMA, "properties": {**builds.SCHEMA["properties"], "reason": BUILD_REASON}}),
         tool("build_status", "Wait (up to 50 s) for a queued build and return its state: queued (with how many ahead), "
                              "building, or done with the result, size, time and errors.", builds.ID_SCHEMA),
         tool("build_list", "List the most recent builds in Main Unity's build queue and their states."),
@@ -485,11 +491,18 @@ def build_tools():
     ]
 
 
+BUILD_REASON = {"type": "string", "description": "Why C# in the last build (player_start without `executable`) can't serve, "
+                                                 "e.g. new serialized fields, or a build to hand over. Only needed when "
+                                                 "nothing but C# changed."}
 BUILD_TOOLS = {"build_player", "build_status", "build_list", "build_withdraw"}
 
 
 async def call_build_tool(name, arguments, root):
     if name == "build_player":
+        reason = arguments.pop("reason", None)
+        instead = await asyncio.to_thread(code_swap.gate, arguments.get("development", False), reason)
+        if instead:
+            return instead
         who = presence.client_label((presence.current() or {}).get("client"))
         build_id = await asyncio.to_thread(builds.request, requested_by=f"{who} in {Path(root).name}", **arguments)
         return await asyncio.to_thread(builds.wait, build_id)
@@ -510,13 +523,17 @@ def player_tools():
              "for all sessions and returns build_id. Retry after build_status succeeds. Set refresh=true to queue "
              "a new build from Main. Pass the returned run_id to player_command for runtime edits and simulation. "
              "The player stops when this chat's turn ends (keep=true leaves it open for the user).",
-             {"type": "object", "properties": {"refresh": {"type": "boolean"}, **players.LIFETIME},
+             {"type": "object", "properties": {"refresh": {"type": "boolean", "description": "Queue a new build. Only for changed assets: "
+                                                           "a preview already runs the C# on disk."}, "reason": BUILD_REASON, **players.LIFETIME},
               "additionalProperties": False}),
         tool("player_start",
-             "Launch a built development player and connect to its Unity Pipeline server (docs/players.md). Needs a "
+             "Launch a development player and connect to its Unity Pipeline server (docs/players.md). Leave `executable` out to "
+             "test your code: the last build is started with the C# as it is on disk now (compiled in seconds, no Unity build, "
+             "no editor; docs/code-swap.md), and assets changed since are listed. Edit, player_stop, player_start again. Needs a "
              "development build made with Pipeline's 'Enable in Development & Profiled Builds' on. Returns a run_id for "
              f"player_command. Several players can run at once; no editor lock is used.{preset_note}",
-             players.START_SCHEMA),
+             {**players.START_SCHEMA, "required": [name for name in players.START_SCHEMA.get("required", []) if name != "executable"]}
+             if code_swap.enabled() else players.START_SCHEMA),
         tool("player_command",
              "Run one Unity Pipeline command inside a running player: e.g. 'runtime status', 'console get', 'runtime "
              "simulate_pointer' (x, y from the bottom-left), 'runtime simulate_key', 'script eval' (code), 'runtime quit', "
@@ -537,27 +554,53 @@ def player_tools():
 PLAYER_TOOLS = {"preview_start", "player_start", "player_command", "player_list", "player_log", "player_stop", "player_capture"}
 
 
+def swapped_player(root, executable):
+    """The build with the code on disk in it; the build itself where that can't be done, saying why."""
+    if not code_swap.enabled():
+        return {"executable": executable}
+    try:
+        return code_swap.prepare(root, executable)
+    except code_swap.CannotSwap as error:
+        return {"executable": executable, "note": str(error)}
+
+
 async def call_player_tool(name, arguments, root):
     if name == "preview_start":
         who = presence.client_label((presence.current() or {}).get("client"))
         requester = f"{who} in {Path(root).name}"
+        if arguments.get("refresh"):
+            instead = await asyncio.to_thread(code_swap.gate, True, arguments.get("reason"))
+            if instead:
+                return {**instead, "use_instead": "preview_start without refresh, or player_start without `executable`"}
         build = await asyncio.to_thread(builds.preview, requester, arguments.get("refresh", False))
         if build["state"] != "ready":
             return build
         spec = PROJECT["preview"]
         times = {key: build.pop(key, None) for key in ("finished", "seconds")}
+        swapped = await asyncio.to_thread(swapped_player, root, build["output"])
         run, contents = await asyncio.gather(
-            asyncio.to_thread(players.start, build["output"], preset=spec.get("preset"),
+            asyncio.to_thread(players.start, swapped["executable"], preset=spec.get("preset"),
                               arguments=spec.get("arguments", ()), started_by=requester, worktree=root, preview=True,
                               idle_minutes=arguments.get("idle_minutes"), keep=arguments.get("keep", False)),
             asyncio.to_thread(builds.contents, times))
-        return {**build, **run, **({"contents": contents} if contents else {}),
+        return {**build, **run, **({"contents": contents} if contents else {}), "swap": swapped,
                 "source": "Cached main-checkout build" + (f". {contents['summary']}" if contents else ".")
-                          + " To test edits it doesn't have: a compatible runtime command, or preview_start with "
-                            "refresh=true."}
+                          + (" Its C# is what is on disk now; for changed assets, preview_start with refresh=true." if swapped.get("base")
+                             else " To test edits it doesn't have: a compatible runtime command, or preview_start with refresh=true.")}
     if name == "player_start":
         who = presence.client_label((presence.current() or {}).get("client"))
-        return await asyncio.to_thread(players.start, started_by=f"{who} in {Path(root).name}", worktree=root, **arguments)
+        if arguments.get("executable"):
+            return await asyncio.to_thread(players.start, started_by=f"{who} in {Path(root).name}", worktree=root, **arguments)
+        swapped = await asyncio.to_thread(code_swap.prepare, root)
+        arguments = {**arguments, "executable": swapped["executable"]}
+        try:
+            run = await asyncio.to_thread(players.start, started_by=f"{who} in {Path(root).name}", worktree=root, **arguments)
+        except RuntimeError as error:
+            newest = max(players.RUNS.glob("*/player.log"), key=lambda path: path.stat().st_mtime, default=None)
+            warning = code_swap.layout_warning(newest) if newest else None
+            raise RuntimeError(f"{error}. {warning}" if warning else str(error)) from error
+        warning = await asyncio.to_thread(code_swap.layout_warning, run["log"])
+        return {**run, "swap": swapped, **({"warning": warning} if warning else {})}
     if name == "player_command":
         return await asyncio.to_thread(players.command, arguments["command"], arguments.get("parameters"),
                                        arguments.get("run_id"), arguments.get("timeout", 60))
