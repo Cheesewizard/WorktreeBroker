@@ -108,6 +108,50 @@ def test_build_player_answers_with_the_quicker_way(game, monkeypatch):
     assert answer["state"] == "not queued"
 
 
+def _add_build(write, record, output, finished, name="20260102-000000-abcdef"):
+    exe = write(output)
+    write(f"{Path(output).parent.as_posix()}/{exe.stem}_Data/Managed/Game.Core.dll", "old")
+    write(f"Library/WorktreeBroker/builds/{name}.result.json",
+          json.dumps({**record, "id": name, "output": str(exe), "finished": finished, "seconds": 100}))
+    return exe
+
+
+def test_a_preview_older_than_the_art_may_be_refreshed_after_a_newer_game_build(game, monkeypatch):
+    root, write, record = game
+    monkeypatch.setitem(broker_state.PROJECT, "preview", {"executable": "GamePreview.exe"})
+    monkeypatch.setattr(broker.presence, "current", lambda: None)
+    monkeypatch.setattr(builds, "preview", lambda requester, refresh: {"state": "queued", "refresh": refresh})
+    _add_build(write, record, "Builds/Previews/20260102-000000-abcdef/GamePreview.exe", END)
+    write("Assets/Game/Art/rock.png", "new", NOW - 600)
+    _add_build(write, record, "Builds/Players/20260103-000000-abcdef/Game.exe", NOW - 300, "20260103-000000-abcdef")
+
+    def refresh():
+        return asyncio.run(broker.call_player_tool("preview_start", {"refresh": True}, root))
+
+    assert code_swap.gate(True, None) is not None  # the newest game build has the art
+    assert refresh() == {"state": "queued", "refresh": True}
+    _add_build(write, record, "Builds/Previews/20260104-000000-abcdef/GamePreview.exe", NOW - 100, "20260104-000000-abcdef")
+    answer = refresh()
+    assert answer["state"] == "not queued" and answer["use_instead"] == "preview_start without `refresh`"
+
+
+def test_a_newer_preview_neither_replaces_nor_blocks_a_game_build(game):
+    root, write, record = game
+    write("Assets/Game/Art/rock.png", "new", NOW - 600)
+    _add_build(write, record, "Builds/Previews/20260102-000000-abcdef/GamePreview.exe", NOW - 100)
+    assert code_swap._newest_base()[1] == Path(record["output"])
+    assert code_swap.gate(True, None) is None
+
+
+def test_with_only_a_preview_a_game_build_is_queued_and_player_start_says_so(game):
+    root, write, record = game
+    write("Library/WorktreeBroker/builds/20260101-000000-abcdef.result.json", json.dumps({**record, "ok": False}))
+    _add_build(write, record, "Builds/Previews/20260102-000000-abcdef/GamePreview.exe", END)
+    assert code_swap.gate(True, None) is None
+    with pytest.raises(code_swap.CannotSwap, match="build_player"):
+        code_swap.prepare()
+
+
 def test_a_changed_layout_is_noticed(tmp_path):
     log = tmp_path / "player.log"
     log.write_text("fine\nA scripted object (probably X?) has a different serialization layout when loading. (Read 1 bytes but expected 2)\n")

@@ -5,7 +5,7 @@ development player keeps its code as DLLs beside the executable, so the code can
 
 How: Unity leaves the exact compiler command of every assembly of the last development player in
 Library/Bee/artifacts/*PDevDbg.dag/<assembly>.rsp. `prepare()`
-  1. takes the newest successful development build as the base and lists what changed since it (code, or anything else);
+  1. takes the newest successful development build (never a preview) as the base and lists what changed since it (code, or anything else);
   2. compiles, with Unity's own compiler and that command, each project assembly whose sources changed, and those that use
      one whose public face changed. Results are cached by content;
   3. makes a copy of the base out of hard links (no time, no disk space) in <builds folder>/Swaps, with the new DLLs in it.
@@ -61,20 +61,31 @@ def _repository():
     return Path(broker_state.REPOSITORY).resolve()
 
 
+def _swappable(record):
+    output = Path(record.get("output") or "")
+    return bool(record.get("ok") and record.get("development") and output.is_file()
+                and _managed(output).is_dir())  # IL2CPP has no Managed folder
+
+
 def _newest_base():
-    """The newest successful development build that still exists: (record, exe)."""
+    """The newest successful development build that still exists: (record, exe). Previews don't count: they are another
+    player (a lighter scene, less content), so they neither stand in for a game build nor make one unnecessary."""
     directory = builds.folder()
     best = None
     for path in directory.glob("*.result.json") if directory.is_dir() else ():
         record = builds._record(path)
-        output = Path(record.get("output") or "")
-        if not record.get("ok") or not record.get("development") or not output.is_file():
+        if not _swappable(record) or builds.is_preview(record["output"]):
             continue
-        if not _managed(output).is_dir():
-            continue  # IL2CPP
         if best is None or float(record.get("finished") or 0) > float(best[0].get("finished") or 0):
-            best = (record, output)
+            best = (record, Path(record["output"]))
     return best
+
+
+def _preview_base():
+    """The preview preview_start would open now: (record, exe)."""
+    path = builds._current_preview_result()
+    record = builds._record(path) if path else {}
+    return (record, Path(record["output"])) if _swappable(record) else None
 
 
 def _managed(exe):
@@ -346,7 +357,8 @@ def prepare(root=None, exe=None):
     else:
         base = _newest_base()
     if not base:
-        raise CannotSwap("There is no development build to put the code into yet")
+        raise CannotSwap("There is no development build to put the code into yet (previews don't count: preview_start opens those). "
+                         "Queue one with build_player, development=true")
     record, exe = base
     found = changes(record, root)
     with locked_file(CACHE / "swap.lock", seconds=240):
@@ -388,12 +400,13 @@ def layout_warning(log):
     return f"Serialized fields changed since the build, so this player misreads its data; a real build is needed: {line.strip()[:240]}" if line else None
 
 
-def gate(development, reason, root=None):
-    """None when a build may be queued, else the answer to give instead of one."""
+def gate(development, reason, root=None, preview=False):
+    """None when a build may be queued, else the answer to give instead of one. A preview is compared with the current
+    preview and a game build with the newest game build: assets that went into one are not in the other."""
     if not enabled() or not development or (reason or "").strip():
         return None
     try:
-        base = _newest_base()
+        base = _preview_base() if preview else _newest_base()
         if not base:
             return None
         found = changes(base[0], root)
@@ -401,9 +414,10 @@ def gate(development, reason, root=None):
         return None  # never stand in the way because something could not be read
     if found["other"]:
         return None
-    what = f"Only C# changed since the last build ({len(found['code'])} file(s))" if found["code"] else "Nothing the player uses changed since the last build"
-    return {"state": "not queued", "use_instead": "player_start without `executable`",
-            "why": f"{what}. player_start without `executable` runs the code as it is on disk in that build, in seconds and without the shared "
+    last, instead = ("preview", "preview_start without `refresh`") if preview else ("build", "player_start without `executable`")
+    what = f"Only C# changed since the last {last} ({len(found['code'])} file(s))" if found["code"] else f"Nothing the player uses changed since the last {last}"
+    return {"state": "not queued", "use_instead": instead,
+            "why": f"{what}. {instead} runs the code as it is on disk in that {last}, in seconds and without the shared "
                    "editor. Queue a build only for what a swap can't carry (changed serialized fields, a new assembly, a new "
                    "[RuntimeInitializeOnLoadMethod], a build to hand over): pass `reason` saying which."}
 

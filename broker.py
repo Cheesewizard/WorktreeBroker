@@ -569,9 +569,9 @@ async def call_player_tool(name, arguments, root):
         who = presence.client_label((presence.current() or {}).get("client"))
         requester = f"{who} in {Path(root).name}"
         if arguments.get("refresh"):
-            instead = await asyncio.to_thread(code_swap.gate, True, arguments.get("reason"))
+            instead = await asyncio.to_thread(code_swap.gate, True, arguments.get("reason"), preview=True)
             if instead:
-                return {**instead, "use_instead": "preview_start without refresh, or player_start without `executable`"}
+                return instead
         build = await asyncio.to_thread(builds.preview, requester, arguments.get("refresh", False))
         if build["state"] != "ready":
             return build

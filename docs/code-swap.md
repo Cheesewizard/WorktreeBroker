@@ -16,7 +16,8 @@ changed since that build, which this player does **not** show. `preview_start` s
 ## When a build is still right
 
 `build_player` with `development: true`, and `preview_start` with `refresh: true`, are turned down (`state: "not queued"`)
-when nothing but C# changed since the last build. Builds with changed assets go through, and so do release builds. To
+when nothing but C# changed since the last build of the same kind: a preview is compared with the current preview, and
+`build_player` with the newest development build that isn't a preview (also the one `player_start` starts). Builds with changed assets go through, and so do release builds. To
 overrule it, pass `reason`. These need a real build:
 
 - assets: textures, shaders, stylesheets, scenes, prefabs, project settings, packages;

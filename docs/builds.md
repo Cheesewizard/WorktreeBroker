@@ -24,7 +24,7 @@ These tools are on every route (main editor, source and player).
 
 | Tool | Arguments | What it does |
 | --- | --- | --- |
-| `build_player` | `output` (the player's file name alone, for example `MyGame.exe`, which builds into `Builds/Players/<build id>[-label]/`; or an absolute path outside `Builds`, which is never cleaned up), `label` (optional folder suffix), `development` (bool, default false), `target` (optional Unity `BuildTarget` name, for example `StandaloneWindows64`) | Queues a build. Waits up to 50 s, then returns the `build_id` and the current state. |
+| `build_player` | `output` (the player's file name alone, for example `MyGame.exe`, which builds into `Builds/Players/<build id>~<session>[-label]/`; or an absolute path outside `Builds`, which is never cleaned up), `label` (optional folder suffix), `development` (bool, default false), `target` (optional Unity `BuildTarget` name, for example `StandaloneWindows64`) | Queues a build. Waits up to 50 s, then returns the `build_id` and the current state. |
 | `build_status` | `build_id` | Waits up to 50 s for the build and returns its state. Call it again to keep waiting. |
 | `build_list` | none | Lists the ten most recent builds and their states. |
 | `build_withdraw` | `build_id` | Removes a request that hasn't started yet. |
@@ -99,18 +99,19 @@ build id, so they sort by time and match `build_status`:
 
 | Folder | Holds |
 | --- | --- |
-| `Previews/<build id>/` | `preview_start`'s cached development players. |
-| `Players/<build id>[-label]/` | `build_player` requests whose `output` is a file name alone. |
+| `Previews/<build id>~<session>/` | `preview_start`'s cached development players. |
+| `Players/<build id>~<session>[-label]/` | `build_player` requests whose `output` is a file name alone. |
 
-Together they keep the newest `builds.keep` of the folders the broker made (default 5 in all, not 5 each). Only folders named by a build id
-(`<build id>` or `<build id>-<label>`) count; the rest of the broker's folders are deleted whenever a build is queued and by the hourly
-housekeeping, except:
+Each session has its own `builds.keep` limit (default 5) across both folders. Sessions do not share a cap.
+The suffix after `~` is a short hash of the host chat ID, or of the broker instance when the client supplies no ID.
+Reusing a cached or pending preview charges only the creator. Folders from before session tagging share a separate group.
 
-- a build that is still queued or building;
-- the preview `preview_start` would hand out now, even if newer preview builds failed;
-- a folder a running process started from (the process list, and as a backstop the folder is renamed before it is
-  deleted, which Windows refuses while a file in it is open);
-- any folder with a file named `KEEP` in it. Pinned folders don't count toward the limit.
+A queued request reserves a slot. The newest build stays. The broker removes the oldest idle builds without a `KEEP`
+file first. If those are exhausted, it rotates out the oldest idle `KEEP` build so overnight work can continue.
+An idle preview can be discarded and rebuilt on demand. Copy releases you need permanently outside these folders.
+
+Running, queued and in-progress builds count toward the limit and are never deleted. If every older slot is busy,
+the session can temporarily exceed the limit. Cleanup retries on the next request and during hourly housekeeping.
 
 A folder you put in `Previews/` or `Players/` by hand (any name that isn't a build id), and anything else you put
 under the builds folder, are never touched. An absolute `output` anywhere inside the builds folder is refused, because

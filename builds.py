@@ -7,20 +7,20 @@ never overwrite each other. The editor builds them one at a time, oldest first, 
 Where builds go (docs/builds.md, "Where builds go"): under the builds folder (project.json `builds.folder`, default
 <repo>/Builds) the broker manages two buckets, each holding one folder per build named by its build id:
 
-    Previews/<build id>/            preview_start's cached development players
-    Players/<build id>[-label]/     build_player requests that pass only a file name
+    Previews/<build id>~<session>/            preview_start's cached development players
+    Players/<build id>~<session>[-label]/     build_player requests that pass only a file name
 
-The two together keep the newest `builds.keep` (default 5) folders the broker made (named by a build id, BUILD_FOLDER).
-Older ones are deleted when a new build is queued and by the hourly housekeeping, except a folder that a running process
-uses, a build still queued or building, and any folder holding a file named KEEP. A folder put in a bucket by hand (any
-other name), anything else under the builds folder, and any absolute output elsewhere are never touched. An absolute
-output anywhere inside the builds folder is refused, so no build there can escape the limit.
+Each session gets builds.keep slots across both buckets. KEEP gives an idle build priority within that budget.
+Queue entries reserve slots before Unity creates the output. Running and building players are never removed.
+Absolute outputs outside the build root and manually named folders are outside retention.
 
 A build is refused while its drive has less than `builds.min_free_gb` (default 10, 0 = no check) free, after deleting the
 builds that may go: a build takes several GB, and a full system drive breaks far more than the build.
 """
 
+from hashlib import sha256
 import json
+import logging
 import os
 import re
 import shutil
@@ -29,8 +29,10 @@ from pathlib import Path
 from uuid import uuid4
 
 import broker_state
+import presence
 from lease import locked_file
 
+PROCESS_STARTED = time.time_ns()
 WAIT_SECONDS = 50
 STATES = ("request", "building", "result")
 DEFAULT_KEEP = 5
@@ -39,7 +41,7 @@ GB = 1024 ** 3  # as Windows shows it
 PIN = "KEEP"
 TRASH_PREFIX = ".deleting-"
 # A folder the broker made in a bucket: <build id> or <build id>-<label slug>. Only these are ever pruned.
-BUILD_FOLDER = re.compile(r"(\d{8}-\d{6})-[0-9a-f]{6}(?:-[A-Za-z0-9-]+)?")
+BUILD_FOLDER = re.compile(r"(\d{8}-\d{6})-[0-9a-f]{6}(?:~(?P<session>[0-9a-f]{16}))?(?:-[A-Za-z0-9-]+)?")
 
 
 class LowDiskSpace(RuntimeError):
@@ -96,6 +98,22 @@ def _new_id():
     return f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid4().hex[:6]}"
 
 
+def _session_key():
+    """One MCP server per session. A host-provided chat id also survives reconnects."""
+    for name in ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"):
+        if os.environ.get(name):
+            return f"{name}:{os.environ[name]}"
+    server = presence.current()
+    if server:
+        return f"broker:{server['pid']}:{server['started']}"
+    return f"process:{os.getpid()}:{PROCESS_STARTED}"
+
+
+def _build_name(build_id):
+    session = sha256(_session_key().encode()).hexdigest()[:16]
+    return f"{build_id}~{session}"
+
+
 def _checked_id(build_id):
     if not build_id or Path(build_id).name != build_id or not all(c.isalnum() or c == "-" for c in build_id):
         raise ValueError(f"Invalid build id: {build_id!r}")
@@ -118,17 +136,17 @@ def request(output, development=False, target=None, requested_by=None, label=Non
     """Queue a build. Returns the build id.
 
     output: just the player's file name (for Windows the .exe, e.g. MyGame.exe), which places it in
-    Players/<build id>[-label]/ where old builds are pruned; or an absolute path outside the builds folder, which is
+    Players/<build id>~<session>[-label]/ where old builds are pruned; or an absolute path outside the builds folder, which is
     left alone. prune_now=False leaves pruning to the caller (preview() prunes after releasing its queue lock).
-    _managed: preview() placing its own build in Previews/<build id>/.
+    _managed: preview() placing its own build in Previews/<build id>~<session>/.
     """
     build_id = _checked_id(build_id) if build_id else _new_id()
     output_path = Path(output)
     if not output_path.is_absolute():
         if output_path.name != str(output) or not output_path.suffix:
             raise ValueError("output is either the player's file name alone (e.g. MyGame.exe, built into "
-                             "Builds/Players/<build id>/) or an absolute path (for Windows, the player's .exe)")
-        output_path = players_folder() / (build_id + (f"-{_slug(label)}" if label else "")) / output_path.name
+                             "Builds/Players/<build id>~<session>/) or an absolute path (for Windows, the player's .exe)")
+        output_path = players_folder() / (_build_name(build_id) + (f"-{_slug(label)}" if label else "")) / output_path.name
     elif label:
         raise ValueError("label only names the folder for a bare file name output; an absolute output names its own")
     elif not _managed and _in_builds_folder(output_path):
@@ -160,8 +178,8 @@ def request(output, development=False, target=None, requested_by=None, label=Non
 def _prune_quietly():
     try:
         prune()
-    except Exception:  # noqa: BLE001 - pruning must never fail a build request
-        pass
+    except Exception:
+        logging.exception("Could not prune player builds")
 
 
 def _record(path):
@@ -273,9 +291,9 @@ def _key(path):
     return os.path.normcase(os.path.abspath(path))
 
 
-def _built_at(path):
-    """When the build folder was made: its build id's timestamp (only BUILD_FOLDER names are ever pruned)."""
-    return time.mktime(time.strptime(BUILD_FOLDER.fullmatch(path.name).group(1), "%Y%m%d-%H%M%S"))
+def is_preview(output):
+    """Whether a build's output is one of preview_start's."""
+    return _key(Path(output).parent.parent) == _key(previews_folder())
 
 
 def _current_preview_result():
@@ -285,8 +303,7 @@ def _current_preview_result():
     for path in results:
         record = _record(path)
         output = Path(record.get("output") or "")
-        if record.get("ok") and record.get("development") and _key(output.parent.parent) == _key(previews_folder()) \
-                and output.is_file():
+        if record.get("ok") and record.get("development") and is_preview(output) and output.is_file():
             return path
     return None
 
@@ -300,10 +317,6 @@ def _busy_folders():
             output = _record(path).get("output")
             if output:
                 busy.add(_key(Path(output).parent))
-    # The preview preview_start would hand out now, even if newer preview builds failed.
-    current = _current_preview_result()
-    if current:
-        busy.add(_key(Path(_record(current)["output"]).parent))
     try:
         import psutil
 
@@ -311,39 +324,84 @@ def _busy_folders():
             exe = process.info.get("exe")
             if exe:
                 busy.add(_key(Path(exe).parent))
-    except Exception:  # noqa: BLE001 - without the process list, the rename below still refuses folders in use
-        pass
+    except Exception as error:
+        raise RuntimeError("Cannot check running players safely") from error
     return busy
 
 
-def prune(keep=None):
-    """Delete all but the newest `keep` broker-made build folders, counted across both buckets. Folders not named like a build
-    (BUILD_FOLDER), e.g. ones a user put there by hand, are left alone. Returns {bucket: [folders removed]}."""
-    keep = keep_count() if keep is None else keep
-    busy = _busy_folders()
-    report = {"previews": [], "players": []}
-    builds = []
+def _retention_groups(busy):
+    groups = {}
     for bucket, parent in (("previews", previews_folder()), ("players", players_folder())):
-        for child in parent.iterdir() if parent.is_dir() else ():
-            if not child.is_dir():
+        if parent.resolve() != parent.absolute():
+            raise RuntimeError(f"Refusing to prune redirected build folder {parent}")
+        paths = {_key(child): child for child in parent.iterdir() if child.is_dir()} if parent.is_dir() else {}
+        # A queued request can occupy a slot before its folder exists.
+        for key in busy:
+            if _key(Path(key).parent) == _key(parent):
+                paths.setdefault(key, Path(key))
+        for child in paths.values():
+            match = BUILD_FOLDER.fullmatch(child.name)
+            if not match or child.is_symlink() or child.is_junction():
                 continue
-            if child.name.startswith(TRASH_PREFIX):
-                shutil.rmtree(child, ignore_errors=True)  # left over from an interrupted delete
-            elif BUILD_FOLDER.fullmatch(child.name) and not (child / PIN).exists():
-                builds.append((bucket, child))
-    builds.sort(key=lambda entry: _built_at(entry[1]), reverse=True)
-    for bucket, build in builds[keep:]:
-        if _key(build) in busy:
-            continue
-        # Rename first: Windows refuses to rename a folder while a file in it is open, so a player the process scan
-        # missed keeps its build intact instead of losing half its files to rmtree.
-        trash = build.with_name(TRASH_PREFIX + build.name)
+            groups.setdefault(match["session"], []).append((bucket, child))
+    return groups
+
+
+def _build_order(entry):
+    path = entry[1]
+    try:
+        created = path.stat().st_birthtime_ns
+    except FileNotFoundError:
+        created = time.time_ns()  # queued
+    return path.name[:15], created, path.name
+
+
+def _victims(entries, busy):
+    # The incoming build must survive even when every previous build has KEEP.
+    ordered = sorted(entries, key=_build_order)
+    idle = [entry for entry in ordered[:-1] if _key(entry[1]) not in busy]
+    return sorted(idle, key=lambda entry: (entry[1] / PIN).is_file())
+
+
+def prune(keep=None):
+    """Reserve the newest slot, then rotate idle builds within each session, unpinned first."""
+    keep = keep_count() if keep is None else keep
+    if keep < 1:
+        raise ValueError("Build retention must allow at least one build")
+    report = {"previews": [], "players": []}
+    if not root().is_dir():
+        return report
+    trash = []
+    with locked_file(root() / ".retention.lock"):
+        busy = _busy_folders()
+        groups = _retention_groups(busy)
+        for parent in (previews_folder(), players_folder()):
+            for path in parent.glob(TRASH_PREFIX + "*"):
+                if BUILD_FOLDER.fullmatch(path.name[len(TRASH_PREFIX):]) and path.is_dir() and not path.is_symlink() and not path.is_junction():
+                    trash.append(path)
+        for entries in groups.values():
+            excess = len(entries) - keep
+            if excess <= 0:
+                continue
+            for bucket, build in _victims(entries, busy):
+                destination = build.with_name(TRASH_PREFIX + build.name)
+                try:
+                    os.rename(build, destination)
+                except OSError as error:
+                    logging.warning("Build still in use or unavailable %s: %s", build, error)
+                    continue
+                report[bucket].append(build.name)
+                trash.append(destination)
+                excess -= 1
+                if not excess:
+                    break
+    for path in trash:
         try:
-            os.rename(build, trash)
-        except OSError:
+            shutil.rmtree(path)
+        except FileNotFoundError:
             continue
-        shutil.rmtree(trash, ignore_errors=True)
-        report[bucket].append(build.name)
+        except OSError as error:
+            logging.warning("Will retry build cleanup for %s: %s", path, error)
     return report
 
 
@@ -418,7 +476,7 @@ def _preview(requested_by, refresh):
         if pending:
             return pending
         build_id = _new_id()
-        output = cache / build_id / executable
+        output = cache / _build_name(build_id) / executable
         # Pruning deletes multi-GB folders: do it after the lock is released, since other brokers wait at most 5 s for it.
         request(str(output), development=True, requested_by=requested_by, build_id=build_id, prune_now=False,
                 _managed=True)
@@ -430,8 +488,8 @@ def _preview(requested_by, refresh):
 
 SCHEMA = {"type": "object", "properties": {
     "output": {"type": "string", "description": "The player's file name alone (for Windows the .exe, e.g. "
-                                                "MyGame.exe): it builds into Builds/Players/<build id>[-label]/, "
-                                                "where only the newest few builds are kept. Or an absolute path outside "
+                                                "MyGame.exe): it builds into Builds/Players/<build id>~<session>[-label]/, "
+                                                "with a per-session build limit. Or an absolute path outside "
                                                 "the Builds folder, which is never cleaned up."},
     "label": {"type": "string", "description": "Optional short name appended to the folder, e.g. voice-timing."},
     "development": {"type": "boolean", "description": "Development build (needed to drive it with player_* tools)."},
