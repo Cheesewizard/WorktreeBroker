@@ -33,6 +33,47 @@ isn't supported yet, and the broker says so.
   (`--write` merges them, keeping a `.bak`; see the dashboard section). A session started before they were added appears
   after its next event.
 
+## Installing, step by step
+
+The [quick start](../README.md#quick-start) in full, with the other layouts and what each command writes.
+
+Every path below comes from your own machine: `install.py` writes the configs from the Python that runs it and from
+where this folder sits, and never needs editing by hand. Run it with the Python you installed `requirements.txt` into.
+
+1. Get this folder and run `python -m pip install -r requirements.txt`. Two layouts work:
+   - **Inside the game** (simplest): a submodule in the game's main checkout,
+     `git submodule add https://github.com/Cheesewizard/WorktreeBroker.git tools/WorktreeBroker`. The broker treats the
+     superproject (your game) as the project, and broker changes are committed inside the submodule.
+   - **Standalone** (the broker in its own clone outside the game, handy when you work on the broker itself; one
+     clone serves one game): clone it anywhere, for
+     example `C:/Tools/WorktreeBroker`. It can't guess the project from where it sits, so step 3 needs `--project`.
+2. Add the Unity package to `Packages/manifest.json`: `"com.philipigo.worktreebroker": "file:../tools/WorktreeBroker/unity-package"`
+   inside the game, or the absolute path for a standalone clone (`"file:C:/Tools/WorktreeBroker/unity-package"`). See
+   `unity-package/README.md`.
+3. `python install.py config` (standalone: `python install.py config --project <your game's main checkout>`). It writes
+   `routes.json` (the main route, pinned to the branch the game is on now) and a minimal `project.json`, and keeps files
+   that already exist. Inside the game both are optional: without `routes.json` the broker works out the same main route
+   by itself, and without `project.json` it runs with defaults. A standalone clone needs `routes.json`.
+4. Register the broker with your chats. Both commands point at this folder's `broker.py`, so every worktree of the
+   game runs the same broker code:
+   - Claude Code: `python install.py claude` writes the broker into the main checkout's `.mcp.json`, the hook that
+     refuses direct Unity MCP calls into `.claude/settings.json`, and the `worktree-broker` skill (how to hold the
+     editor and players only while in use, and how to resolve refusals, leases and shared-file commits) into
+     `.claude/skills/`. Only the broker's own entries are replaced. Any MCP client also gets a short version of those
+     rules from the broker's MCP `instructions` at connect.
+   - Codex: `python install.py codex` writes each worktree's `.codex/config.toml` (broker on, direct Unity MCP off),
+     keeping any that exist, and the `worktree-broker` skill into `~/.codex/skills/`.
+5. Open the main checkout in Unity, then start a chat (or reopen a running one) and call `worktree_capabilities`. It
+   says which route the chat is on and how to check its work there.
+6. Optional: `python install.py claude-hooks` prints the Claude Code hooks that give the dashboard each chat's state
+   (`--write` merges them into `~/.claude/settings.json` and keeps a `.bak` copy). Then double-click
+   `Open Dashboard.cmd`: it uses the `pythonw` next to the Python that ran the installer, then the `py` launcher, then
+   `pythonw` on PATH.
+7. Optional, to test in players: set `preview.executable` ([Parallel UI previews](players.md#parallel-ui-previews)) and
+   `code_swap.roots` ([Code swap](code-swap.md#settings)) in `project.json`. Code swap is off without its section.
+8. Optional: add your own `verify` checks to `project.json` ([Bring your own compile check](checks-and-git.md#bring-your-own-compile-check), and
+   `project.example.json`).
+
 ## Project configuration
 
 The broker knows nothing about any particular game. Two files next to `broker.py` describe the project, and a feature

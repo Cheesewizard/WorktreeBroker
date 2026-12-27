@@ -94,5 +94,5 @@ and its approval settings, and clients use them for approvals rather than puttin
 | `.github/workflows/tests.yml` | Windows CI: compiles every module and runs the pytest suite. In the broker's own repository it runs as is; inside another repository, copy it to that repository's `.github/workflows/`. |
 | `live-reload/` | Prototype standalone-player patcher (Cecil bridge); your project supplies the bridge's C#. |
 | `CHANGELOG.md` | Release notes. |
-| `README.md`, `docs/` | The overview and quick start; the reference pages (configuration, live reload, shared editor, checks and git tools, dashboard, players, player builds, this page). |
+| `README.md`, `docs/` | The overview and quick start; the reference pages (how it works, configuration, live reload, shared editor, checks and git tools, dashboard, players, player builds, this page). |
 | `.runs/`, `.sync/`, `.sessions/` | Local state: runs, captures, snapshots, chat state (gitignored). |

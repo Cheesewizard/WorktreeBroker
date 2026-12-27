@@ -40,7 +40,8 @@ beyond the newest 500 are deleted.
   from the last day or a running player (`player.keep_captures`, `player.max_captures_gb`). They used to pile up for 7 days.
 - Housekeeping now runs every hour while a broker is open, not only when one starts, and always with the installed code and
   settings.
-- README: who the broker is for now includes one long-running chat, and a new section says how to use it.
+- The README is shorter: what the broker does, a five-step start and how to use it. The details moved to
+  `docs/how-it-works.md` and `docs/configuration.md#installing-step-by-step`.
 
 ### Fixed
 
