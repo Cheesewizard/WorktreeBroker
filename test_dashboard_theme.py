@@ -136,6 +136,7 @@ def test_switching_theme_keeps_page_filter_selection_and_history(tmp_path, monke
 
     monkeypatch.setattr(dashboard, "SETTINGS", tmp_path / "dashboard.json")
     dashboard.SETTINGS.write_text('{"theme": "Light"}', encoding="utf-8")
+    monkeypatch.setattr(dashboard, "configured_routes", lambda: [])  # a fresh clone has no routes.json
     for poll in ("poll", "poll_editor", "poll_activity", "poll_graphs", "poll_usage", "poll_performance", "tick"):
         monkeypatch.setattr(dashboard.Dashboard, poll, lambda self, **_: None)
     root = tk_root()
