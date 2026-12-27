@@ -257,10 +257,29 @@ def test_gpu_summary_does_not_derive_adapter_totals_from_the_visible_processes()
     assert "No spill" not in str(performance.describe_gpu(dict(RX, users=[])))
 
 
+@pytest.mark.parametrize("process_only", [False, True])
+def test_gpu_cards_recover_when_windows_reassigns_ids(monkeypatch, process_only):
+    old = dict(RX, hardware=(1, 2, 3), luid=(0, 1))
+    new = dict(old, luid=(0, 9))
+    scans = iter([[old], [old], [new]])  # DXGI lags the counters by one sample
+    monkeypatch.setattr(performance, "enumerate_adapters", lambda: next(scans))
+    performance.adapters.cache_clear()
+    try:
+        counts = {"Dedicated Usage": GIB}
+        assert performance.matched_adapters({old["luid"]: counts})[0]["usage"] == counts
+        usage = {} if process_only else {new["luid"]: counts}
+        users = {new["luid"]: [42]} if process_only else {}
+        performance.matched_adapters(usage, users)
+        for _ in range(2):  # steady state reuses the recovered device
+            assert performance.matched_adapters(usage, users) == [dict(new, usage=usage.get(new["luid"]))]
+    finally:
+        performance.adapters.cache_clear()
+
+
 def test_identical_physical_gpus_remain_separate_even_when_idle(monkeypatch):
     first = dict(RX, hardware=(1, 2, 3))
     second = dict(first, luid=(0, 9))
-    monkeypatch.setattr(performance, "adapters", lambda: [first, second])
+    monkeypatch.setattr(performance, "adapters", lambda ids: [first, second])
     # A real idle GPU still reports counters (zeros); only phantom LUIDs report none (see the next test).
     usage = {(0, 1): {"Dedicated Usage": GIB, "Shared Usage": 0}, (0, 9): {"Dedicated Usage": 0, "Shared Usage": 0}}
     matched = performance.matched_adapters(usage)
@@ -273,10 +292,10 @@ def test_copies_of_one_gpu_without_counters_are_folded(monkeypatch):
     # DXGI can list an integrated GPU under several LUIDs; only one has memory counters.
     igpu = dict(IGPU, hardware=(4098, 5567, 1), luid=(0, 1))
     copies = [dict(igpu, luid=(0, 2)), dict(igpu, luid=(0, 3))]
-    monkeypatch.setattr(performance, "adapters", lambda: [*copies, igpu])
+    monkeypatch.setattr(performance, "adapters", lambda ids: [*copies, igpu])
     matched = performance.matched_adapters({(0, 1): {"Dedicated Usage": GIB, "Shared Usage": 0}})
     assert [adapter["luid"] for adapter in matched] == [(0, 1)]
-    monkeypatch.setattr(performance, "adapters", lambda: copies)
+    monkeypatch.setattr(performance, "adapters", lambda ids: copies)
     assert len(performance.matched_adapters({})) == 1  # none counted: still one card, not two
 
 
@@ -297,6 +316,48 @@ def test_missing_process_counter_is_reported_as_unavailable():
     words = performance.describe_gpu(dict(RX, users=users))
     assert "unavailable shared" in words["users"][0]
     assert "0.0 MiB shared" not in words["users"][0]
+
+
+def test_live_graph_window_expires_by_elapsed_time():
+    from collections import deque
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+    from dashboard import Dashboard
+
+    dashboard = Dashboard.__new__(Dashboard)
+    dashboard.page = "overview"
+    dashboard.chip_cpu = SimpleNamespace(set=lambda *args: None)
+    dashboard.graph_error = SimpleNamespace(pack_forget=lambda: None)
+    dashboard.graph_history = deque([(0, {}), (1, {}), (2, {}), (57, {})])
+    dashboard.graph_future = Future()
+    dashboard.graph_future.set_result((62, {"cpu": 42}, ""))
+    dashboard.finish_graphs()
+    assert [stamp for stamp, _ in dashboard.graph_history] == [2, 57, 62]
+    assert dashboard.graph_future is None
+
+
+def test_graph_sampler_restarts_after_pause_and_isolates_gpu_errors(monkeypatch):
+    from types import SimpleNamespace
+    import dashboard
+    import psutil
+
+    sampler = dashboard.ActivitySampler()
+    clock = iter([1, 2, 20, 21])
+    monkeypatch.setattr(dashboard, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    monkeypatch.setattr(psutil, "cpu_percent", lambda interval, percpu=False: [30, 40] if percpu else 35)
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: SimpleNamespace(total=100, available=27))
+    monkeypatch.setattr(sampler.gpu, "sample", lambda: {(0, 4): 55})
+    assert sampler.read() == (1, {"memory": 73}, "")
+    live = {"memory": 73, "cpu": 35, ("cpu", "Logical processor 0"): 30, ("cpu", "Logical processor 1"): 40}
+    assert sampler.read() == (2, {**live, (0, 4): 55}, "")
+    assert sampler.read() == (20, {"memory": 73}, "")
+
+    def unavailable():
+        raise RuntimeError("counter offline")
+
+    monkeypatch.setattr(sampler.gpu, "sample", unavailable)
+    assert sampler.read() == (21, live, "GPU activity unavailable: counter offline")
+    sampler.gpu.close()
 
 
 def test_dashboard_renders_all_adapters_and_restores_cards_without_changing_focus():
@@ -327,15 +388,59 @@ def test_dashboard_renders_all_adapters_and_restores_cards_without_changing_focu
         dashboard.render_performance(sample)
         assert len(dashboard.gpu_users) == 3
         # Overview shows the discrete GPU's video memory only; Machine has a card per GPU and the caveat once.
-        assert dashboard.overview_meters["gpu"][1].cget("text").startswith("Example Discrete X1 video memory  7.0 of")
+        assert dashboard.overview_meters["gpu"].text.startswith("Example Discrete X1 video memory  7.0 of")
         assert dashboard.machine_cards["gpu0"][0].title.cget("text") == "Example Discrete X1"
         assert "(integrated)" in dashboard.machine_cards["gpu1"][0].title.cget("text")
         assert "(type unknown)" in dashboard.machine_cards["gpu2"][0].title.cget("text")
         assert dashboard.machine_cards["gpu2"][0].outer.grid_info()["row"] == 1
         assert "unverified" in dashboard.gpu_note.cget("text")
         assert "Room for" in dashboard.room_line.cget("text") or "No room" in dashboard.room_line.cget("text")
+        dashboard.graph_history.extend([(1, {"cpu": 30, "memory": 50, (0, 1): 77, (0, 2): 0}),
+                                        (2, {"cpu": 40, "memory": 51, (0, 2): 5})])
+        dashboard.draw_graphs()
+        assert dashboard.graphs["gpu0"].points == [(1, 77), (2, None)]
+        assert dashboard.graphs["gpu0"].value.cget("text") == "—"
+        assert dashboard.graphs["gpu1"].points == [(1, 0), (2, 5)]
+        assert dashboard.graphs["cpu"].value.cget("text") == "40%"
+        assert dashboard.graphs["memory"].value.cget("text") == "51%"
+        sample["gpus"].reverse()
+        dashboard.render_performance(sample)
+        assert dashboard.graphs["gpu0"].points == [(1, None), (2, None)]
+        assert dashboard.graphs["gpu2"].points == [(1, 77), (2, None)]
+        sample["gpus"].reverse()
+        rows, detail = dashboard.gpu_users["gpu0"]
+        users = sample["gpus"][0]["users"]
+        users.append({"pid": 91, "name": "Speech.exe", "label": "voice.gguf", "dedicated": 512 * MIB, "shared": None})
+        dashboard.render_performance(sample)
+        assert [cell.cget("text") for cell in rows[0]] == ["Speech", "512.0", "—"]
+        assert "voice.gguf" in detail.cget("text")
+        assert [cell.cget("text") for cell in dashboard.cpu_rows[0]] == ["Unity", "21%"]
+        dashboard.graph_history.append((3, {"cpu": 32, "memory": 49, (0, 1): 31, ((0, 1), "3D"): 24}))
+        dashboard.open_resource("cpu")
+        assert dashboard.resource_detail.graph.points[-1] == (3, 32)
+        dashboard.switch_resource("memory")
+        assert dashboard.resource_detail.graph.points[-1] == (3, 49)
+        dashboard.switch_resource((0, 1))
+        expanded = dashboard.resource_detail
+        assert expanded.table.item("91", "text") == "Speech.exe"
+        expanded.selector.set("3D")
+        expanded.draw()
+        assert expanded.graph.points[-1] == (3, 24)
+        sample["gpus"].reverse()
+        dashboard.render_performance(sample)
+        assert expanded.graph.points[-1] == (3, 24)
+        expanded.back.invoke()
+        assert dashboard.resource_detail is None
+        assert dashboard.graphs["gpu2"].points[-1] == (3, 31)
+        sample["gpus"].reverse()
+        users.clear()
+        dashboard.render_performance(sample)
+        assert not rows[0][0].grid_info()
+        assert detail.cget("text") == "No process memory counters available"
+        dashboard.open_resource("gpu0")
         sample["gpus"], original = [], sample["gpus"]
         dashboard.render_performance(sample)
+        assert dashboard.resource_detail is None
         assert not dashboard.machine_cards["gpu0"][0].outer.grid_info()
         sample["gpus"] = original
         dashboard.render_performance(sample)
@@ -371,6 +476,21 @@ def test_gpu_names_drop_trademarks_and_vendor(name, short):
     import dashboard
 
     assert dashboard.short_gpu_name(name) == short
+
+
+def test_empty_adapter_arrays_reopen_query_without_losing_process_usage(monkeypatch):
+    from types import SimpleNamespace
+    process = {"pid_42_luid_0x0_0x9_phys_0": GIB}
+    counters = [(category, field, process if category == "GPU Process Memory" else {})
+                for category in ("GPU Adapter Memory", "GPU Process Memory") for field in performance.GPU_FIELDS]
+    closed = []
+    pdh = SimpleNamespace(CollectQueryData=lambda q: None, PDH_FMT_LARGE=1,
+                          GetFormattedCounterArray=lambda counter, fmt: counter, CloseQuery=closed.append)
+    monkeypatch.setitem(sys.modules, "win32pdh", pdh)
+    monkeypatch.setattr(performance, "_gpu_query", {"query": 7, "counters": counters})
+    totals, processes, _ = performance.gpu_memory()
+    assert totals == {} and processes[42]["Dedicated Usage"] == GIB
+    assert closed == [7] and performance._gpu_query["query"] is None
 
 
 def test_gpu_counter_arrays_are_split_per_adapter_and_process():
@@ -409,10 +529,20 @@ def test_a_failing_gpu_section_leaves_memory_and_processes_live(monkeypatch):
         raise RuntimeError("GPU counters broke")
 
     monkeypatch.setattr(performance, "gpu_memory", broken)
+    monkeypatch.setattr(performance, "system_counters", lambda: {})
     result = performance.sample([])
     assert result["errors"] == {"GPU memory": "GPU counters broke"}
     assert result["total_ram"] > 0 and result["system"] and result["page_file"].get("drive")
     assert performance.describe(result)["commit"].startswith("Reserved memory  ")
+
+
+def test_restricted_session_does_not_claim_zero_editors(monkeypatch):
+    monkeypatch.setenv("CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY", "sandbox")
+    monkeypatch.setattr(procs, "processes", lambda: {})
+    words = performance.describe(performance.sample([]))
+    assert "0 Unity editors" not in words["capacity"]
+    assert "Open Dashboard.cmd" in words["capacity"]
+    assert words["room_level"] == "warn"
 
 
 def test_process_table_falls_back_to_psutil(monkeypatch):
@@ -496,11 +626,12 @@ def test_activity_log_is_parsed_only_when_it_changes_and_drawn_only_when_shown(t
         dashboard = Dashboard.__new__(Dashboard)
         dashboard.root, dashboard.fonts = root, ui.apply(root)
         dashboard.activity_filter = tk.StringVar(value="All calls")
-        dashboard.activity_signature, dashboard.activity_shown = None, None
+        dashboard.activity_signature, dashboard.activity_shown, dashboard.recent_shown = None, None, None
         dashboard.activity_events, dashboard.activity_calls, dashboard.activity_problems = [], [], []
         badges = []
         dashboard.rail = type("Rail", (), {"badge": lambda self, *args: badges.append(args)})()
         dashboard.build_activity(ttk.Frame(root))
+        dashboard.build_overview(ttk.Frame(root))
         monkeypatch.setattr(Dashboard, "activity_files", staticmethod(lambda: (log, guard)))
         reads = []
         original = dashboard_module.tail_jsonl
@@ -511,6 +642,7 @@ def test_activity_log_is_parsed_only_when_it_changes_and_drawn_only_when_shown(t
         assert len(reads) == 2  # both files once, then nothing: unchanged size and mtime
         assert badges[-1] == ("activity", "1", "error")
         assert dashboard.activity_tree.get_children() == ()  # not drawn while another page shows
+        assert len(dashboard.recent_tree.get_children()) == 1  # Overview's own short list is
         dashboard.page = "activity"
         dashboard.fill_activity()
         assert len(dashboard.activity_tree.get_children()) == 1 and len(reads) == 2

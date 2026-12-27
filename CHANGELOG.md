@@ -13,6 +13,7 @@ beyond the newest 500 are deleted.
 - **Code swap** (`docs/code-swap.md`): `player_start` without `executable` runs the C# on disk in the last development build,
   compiled in seconds without Unity's editor, and `preview_start` does the same with its cached preview. Development builds
   that only C# asks for are turned down unless `reason` is given. On when `project.json` has a `code_swap` section.
+  Previews and game builds are compared separately, so a new game build doesn't stop an old preview being refreshed.
 - `preview_start` and `build_status` say what a build holds: its commit, how many unsaved changes it included, and which
   files under `Assets` and `Packages` have changed since (`contents`). Works for existing builds; the Unity package is
   unchanged.
@@ -21,11 +22,20 @@ beyond the newest 500 are deleted.
 - A broker that runs older code than what is installed says so in a tool result (once, then every 30 minutes), and
   `broker_status` lists outdated brokers.
 
+- The dashboard has a light and a dark theme, and can match Windows (the default). Choose at the bottom left.
+
 ### Changed
 
-- `builds.keep` (default 5) is now one limit across `Builds/Previews` and `Builds/Players`, not five in each, and an
-  absolute build output anywhere inside the builds folder is refused. Builds sent to other folders there were never
-  deleted and filled the disk.
+- The Usage page shows Claude Code and ChatGPT (Codex) side by side, for all projects or only this one, each with its plan
+  limit, and names each chat's app and model. The first scan after upgrading takes a few minutes.
+- The dashboard has a new look: plain sections instead of boxes, coloured squares beside states, and colour kept for
+  things that need attention. Overview opens with three status cells and also
+  lists the newest broker calls; Machine puts Unity's processes right under the graphs, and the lists of who uses what
+  below them. Both scroll in a small window. Everything they showed before is still there.
+- `builds.keep` (default 5) is now a limit per chat session, across `Builds/Previews` and `Builds/Players` together, so one
+  chat's builds don't push out another's. A `KEEP` file makes a build the last of its session's to go, but no longer keeps
+  it for good. An absolute build output anywhere inside the builds folder is refused: builds sent to other folders there
+  were never deleted and filled the disk.
 - Player screenshots have a limit: housekeeping keeps the newest 500, up to 1 GB, across all player runs, plus anything
   from the last day or a running player (`player.keep_captures`, `player.max_captures_gb`). They used to pile up for 7 days.
 - Housekeeping now runs every hour while a broker is open, not only when one starts, and always with the installed code and
@@ -34,6 +44,9 @@ beyond the newest 500 are deleted.
 
 ### Fixed
 
+- Fixed the Usage page's counts: it left out every other project, added Claude and Codex together, let cache reads (over 95%)
+  hide the rest, counted replies copied into forked chats twice, split days at midnight UTC, and showed an old Codex limit
+  because it only read this project's chats.
 - Fixed commits removing files from git: when the shared index missed its refresh after a commit that added a file, the
   next commit naming that file deleted it. Failed refreshes are now redone by the next commit, and a file still on disk
   is only removed with `--untrack` (new in `commit_paths`: `untrack`). For a file staged as deleted but still on disk,
@@ -51,6 +64,8 @@ beyond the newest 500 are deleted.
   which files such a command may have changed (`unknown_edits`).
 - Fixed empty `.git/index.lock` files left in the project: the shell-command hook's `git status` could be killed at the
   hook's time limit while it held the optional index lock. The broker now runs git with `GIT_OPTIONAL_LOCKS=0`.
+- A `preview.seed_files` entry whose fixture is gone now fails `preview_start` with a message naming the entry and
+  saying to remove or replace it, instead of a bare `[Errno 2]`.
 
 ## 0.2.0 (2026-12-05)
 

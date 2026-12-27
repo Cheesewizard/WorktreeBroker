@@ -4,37 +4,49 @@ Pages, chat states, the editor line, machine headroom and token usage. Part of [
 
 Run `python dashboard.py` or double-click `Open Dashboard.cmd`.
 
-**Layout.** A docked page rail on the left (Overview, Worktrees, Activity, Machine, Usage), a header with four status chips (editor, chats,
-CPU, memory; click one to open its page) and a status bar. Badges on the rail count chats that need you (working chats
-are the chats chip's job), calls that failed or were cut off in the last hour, and low memory. Styling is `dashboard_ui.py` (one palette, ttk
-styles on Tk's `clam` theme, cards, pills, meters; no third-party theme). The window is DPI aware, so pixel sizes go
-through `dashboard_ui.px` to scale with the display.
+**Layout.** A page list on the left (Overview, Worktrees, Activity, Machine, Usage), a header with four status chips
+(editor, chats, CPU, memory; click one to open its page) and a status bar. Badges on the list count chats that need you
+(working chats are the chats chip's job), calls that failed or were cut off in the last hour, and low memory. The window
+is DPI aware, so pixel sizes go through `dashboard_ui.px` to scale with the display.
+
+**Theme.** The menu at the bottom left offers **Light**, **Dark** and **Match Windows** (the default: Windows' own app
+mode, followed while the dashboard is open). The choice is kept in `.runs/dashboard.json`. Colours mean the same in both:
+teal is the selected page and live graphs; amber, red, green and blue are states, always with the state written beside
+them; meters are grey until their figure is a problem.
+
+How it is built (`dashboard_ui.py`): one set of colour names per theme on Tk's `clam` theme, no third-party theme. An open
+window is recoloured in place. Building it again in the other colours was tried first: simpler, but it took seconds on a
+busy machine. Tk 8.6 can't colour one cell of a table, so the state squares are drawn on one narrow strip over the state
+column; a widget per square and row line was tried and made pages open twice as slowly.
 
 - **Overview.** Answers, top to bottom, "does anything need me, who is doing what, can I use the editor or start a
-  player". One coloured sentence on top ("Nothing needs you (2 working) · Editor free · Room for 1 more player, not
-  another editor"; amber when a chat needs you, red when main doesn't compile). Below it every live chat (and any not
-  closed in the last 6 h), named by its own title, with its state, worktree, last Unity call and when it last changed.
-  At the bottom the shared editor (a state pill, only the lines that say something: a running call, the lease, Play
-  mode, the compile, when it was last used; **Free the editor** appears only when there is Play mode or a lease to end)
-  and memory (RAM, reserved memory and the discrete GPU's video memory; a warning only for a problem that stops work,
-  and a red line for any part of the machine sample that couldn't be read).
-  The header chips are hidden on Overview because the sentence says the same. Double-click a chat to open it on the
-  Worktrees page.
+  player". Three status cells ("Nothing needs you", "Editor free", "Room for 1 more player"), each with a line of detail
+  and its state's colour on the edge, tinted when it is a problem; click one for its page. Then every live chat (and any
+  not closed in the last 6 h), named by its own title, with its state, worktree, last Unity call and when it last changed;
+  double-click one to open it on the Worktrees page. Below, on the left, the 40 newest broker calls (double-click for the
+  Activity page). On the right, the shared editor (a state pill, and only the lines that say something: a running call,
+  the lease, Play mode, the compile, when it was last used; **Free the editor** appears only when there is Play mode or a
+  lease to end) and the machine (RAM, reserved memory and the discrete GPU's video memory; a warning only for a problem
+  that stops work, and a red line for any part of the machine sample that couldn't be read). The header chips are hidden
+  here because the cells say the same.
 - **Worktrees.** The table below, with a name/branch filter and **Show idle worktrees** (off by default: a worktree is
   idle without a Unity window or a chat in the last day; closed chats show only with it on). Chats show their own title (the
   last `custom-title` line of a Claude Code transcript, `broker_state.session_title`), else a short id
   (`Claude Code · pid 50228`, `Codex · 3f2a`). A details pane shows the selection with **Jump to window**, **Open
   folder**, **Start player** (and Pause / Resume / Recover with a Codex control host).
 - **Activity.** The call log (`.runs/activity.jsonl`) and the guard's actions (`editor-guard.jsonl`, in `<project>/Library/WorktreeBroker/`), newest first:
-  time, chat, worktree, tool, duration and result. Slow calls (60 s+) are amber; failed calls are red with the error
+  time, chat, worktree, tool, duration and result. Slow calls (60 s+) are marked amber; failed calls red with the error
   message (the log now keeps it, never arguments or results); calls the broker cut off at their limit say so. Filter by
   editor calls, problems or guard actions; the summary gives the last hour's calls, failures and longest call. The logs
   are checked every 3 s but parsed only when their size or modification time changed, and the table is rebuilt only
   while the Activity page is showing; on other pages only the rail badge is recounted.
-- **Machine.** First what can be started and what limits it, then CPU, memory and one card per GPU (copies of one GPU
-  that DXGI lists under extra LUIDs without memory counters are folded; a GPU Windows reports as integrated has its
-  always-full carve-out drawn grey, not red), the GPU caveat once, every Unity process with its helpers and GPU memory, and the largest
-  process groups.
+- **Machine.** First what can be started and what limits it. Then one card each for CPU, memory and every GPU, with its
+  graph and main figures (copies of one GPU that DXGI lists under extra LUIDs without memory counters are folded; a GPU
+  Windows reports as integrated has its always-full carve-out drawn grey, not red). Then every Unity process with its
+  helpers and GPU memory. Then, in the same columns as the cards, who uses them: the busiest processes, storage (the page
+  file and its drive) and each GPU's processes. Last the GPU caveat and the largest process groups.
+
+Overview and Machine scroll when the window is too small for them (`dashboard_ui.ScrollPage`).
 
 **Worktrees page.** One row per worktree of the project, with its AI chats under it, named by their MCP client (Claude Code,
 Codex, Cursor, ...); a Claude chat and a Codex chat can work side by side in different worktrees. The most urgent rows
@@ -42,10 +54,10 @@ sort to the top:
 
 | State | Colour | Meaning |
 | --- | --- | --- |
-| **Needs you** | bold amber | A Claude Code session is waiting on a permission prompt or a question. |
+| **Needs you** | amber, row tinted | A Claude Code session is waiting on a permission prompt or a question. |
 | **Working** | green | A turn is running. After 2 hours with no news it shows **Working? (quiet)**, and after 6 hours **Stopped** (the chat ended without its Stop hook). |
 | **Your turn** | blue | The last turn finished; the chat is waiting for your next message. |
-| **Connected** | teal | The chat's broker is running but no hook says more (any MCP client; no hooks needed). |
+| **Connected** | grey | The chat's broker is running but no hook says more (any MCP client; no hooks needed). |
 | **Stopped** | grey | The turn was interrupted, failed, or never recorded an end. |
 | **Closed** | grey | The session ended (hidden after an hour). |
 
@@ -86,6 +98,19 @@ then one row per Unity editor or project player on the machine (not only the wor
 (import workers, shader compilers and similar) folded in. An editor whose project isn't a worktree is marked **not a
 worktree** in amber. Every header sorts.
 
+**Live graphs.** The Machine page plots the last 60 seconds on a fixed 0–100% scale. The dashboard samples
+once a second while Overview or Machine is open. CPU covers all logical processors. RAM shows the share of physical
+memory in use. Each GPU shows its busiest engine for that interval. Windows reports engine activity per process,
+so the dashboard adds shares on the same physical engine before taking the maximum for each adapter. The memory
+meters below each GPU graph show separate measurements. A dash or a gap means there was no reading, including
+the first interval while the rate counters start. The detailed process tables retain their five-second cadence.
+
+Click a graph or focus it with Tab and press Enter or Space to expand it. Hover over the large graph to read
+a sample. The left menu switches resources. The right menu selects a logical processor or GPU engine.
+GPU engine names include the physical adapter and engine indices to distinguish identically named engines.
+CPU and RAM tables group processes by executable name. GPU tables show individual processes by memory usage.
+Choose **All resources** or press Esc to return. Changing views preserves the same minute of samples.
+
 **Memory on each GPU.** Each hardware adapter enumerated by DXGI has its own card, including adapters with
 zero dedicated memory and identical cards with different adapter LUIDs. Overview and Machine show dedicated and shared
 usage separately against that adapter's reported capacities. No GPU type is inferred from its memory size (an integrated
@@ -93,7 +118,7 @@ GPU can have a large carve-out): integrated or discrete is Windows' own answer, 
 (`gpu_adapters.py`). A GPU DXCore can't answer for is marked **type unknown** and is never used as the Overview's
 discrete GPU; with no GPU known to be discrete, the Overview shows no GPU meter.
 
-Each GPU card lists processes with nonzero dedicated or shared usage, biggest first (six at most, then "+N more"),
+Each GPU's list below the Unity table shows processes with nonzero dedicated or shared usage, biggest first (four at most, then "+N more"),
 with both counters shown separately in MiB. Each process includes what it runs: the model
 file from `-m` / `--model` or a model-file argument (`.gguf`, `.safetensors`, `.onnx`, ...; a generic name such as
 `model.gguf` gets its folder), the models a `--config` JSON lists (llama.cpp-style servers; a lazily loading server lists
@@ -118,7 +143,7 @@ reserved memory grows the page file until its drive fills):
 That call uses the x64 layout; on a 32-bit Python, or when the call fails, `procs.py` reads the same table with psutil
 instead (one open per process: seconds per sample on a busy machine), and the Machine page says so.
 
-The **Memory card** shows RAM, reserved against the commit limit (with the headroom), the **page file** (size on disk,
+The **Memory card** shows RAM and reserved against the commit limit (with the headroom). **Storage** shows the **page file** (size on disk,
 in use, peak, system-managed or fixed; amber once it is bigger than RAM, red at twice RAM) and **free space on the page
 file's drive** (amber under 25 GiB, red under 10 GiB). A system-managed page file only shrinks after a restart, so a
 banner explains a page file that has grown past RAM. The page-file numbers come from one
@@ -136,11 +161,11 @@ reservation and how many instances have lost their parent (the likeliest leftove
 **Banners** at the top of the page (the most serious one also on the Overview card): RAM under 2 GiB free, commit at 90 %
 of the limit or more, a grown page file, and a nearly full page-file drive.
 
-**CPU** is a share of the whole machine (all logical processors), like Task Manager, averaged over the time since the
+**Process CPU** is a share of the whole machine (all logical processors), like Task Manager, averaged over the time since the
 previous sample (5 s while the Overview or Machine page is open), so the first sample after opening shows "measuring".
 A sample less than 0.5 s after the previous one (a page opened just as a poll was due) reuses the last figures.
-It appears as a header chip, a meter on the Overview, a card on the Machine page (all processes, and the Unity editors
-and players together), a **CPU with helpers** column, and the busiest process groups under the table. Per-process CPU
+The CPU card shows the combined load from Unity editors and players; the busiest process groups are listed below it.
+The Unity table includes helper processes in its CPU column. The header chip follows the one-second CPU graph. Per-process CPU
 time comes from the same process-table call (user plus kernel time), keyed by pid and start time so a reused pid never
 borrows another process's time; the machine total is Windows' own (psutil). The per-process sum runs below the total:
 interrupt time and processes that exited during the interval belong to no running process. The process table, page files,
@@ -170,26 +195,26 @@ worktree, telling it to check existing results first. **Recover all** resumes un
 
 ### The Usage page (`usage.py`)
 
-Token use per worktree and per chat. No hooks are needed: Claude Code and Codex already log exact usage for every model
-call in their transcripts, and `usage.py` reads them.
+Token use of Claude Code and ChatGPT (Codex), side by side. No hooks are needed: both already log exact usage for every
+model call on this PC, and `usage.py` reads that.
 
-- **Sources.** Claude Code: `~/.claude/projects/<folder>/<session>.jsonl`, plus `<session>/subagents/*.jsonl` counted
-  toward their chat. Each assistant entry carries cwd, session, model and usage; a streamed reply is logged several times
-  under one message id, so each call counts once. Codex: `~/.codex/sessions/YYYY/MM/DD/*.jsonl`, using the session's
-  cwd and the change in its running `total_token_usage`. Only the project's folders count.
-- **Cards.**
-  - Tokens in the period, with the part that isn't cache reads (new input, cache writes and output are what use a plan
-    up; cache reads are cheap).
-  - Claude's plan limit: Claude logs a `quotaLimits` entry only when a call hits a limit, so the card shows "limit
-    reached, resets at" or when it was last hit. It isn't a share of the allowance.
-  - Codex's plan limit: Codex logs `used_percent` of its window and the reset time with every token count.
-- **Tables.** One row per worktree (Codex worktrees are named by their folder, e.g. "codex 857f") and one per chat:
-  title, worktree, total, cache writes, output, images received, calls, last call. The period is Today, Last 2 days or
-  Last 7 days.
-- **Cost of reading.** Incremental: `.runs/usage-cache.json` keeps each file's byte offset and per-day, per-model sums.
-  The first read of a week of logs (often several GB) takes a few minutes in the background; a refresh, every minute,
-  takes under a second. Lines are filtered by substring before JSON
-  parsing, and files untouched for 7 days are skipped.
-- **Command line:** `python usage.py [days]` prints the same per-worktree and per-chat totals and the latest limits.
+- **Choose** the period (Today, Last 2 days, Last 7 days; days are local) and **All projects** (the default, since a plan
+  is shared by all of them) or only this project.
+- **Cards**, one per tool: *new tokens* (input, cache writes and output), then cache reads and calls. Cache reads are a
+  chat's earlier messages sent again with every call: typically over 95% of any total, and cheap, so they are never added
+  in. Below that the plan limit. Codex logs the share used and the reset time, for the whole account. Claude Code only
+  logs *hitting* a limit, so its card says whether that is so now, or when it last was, and draws no bar.
+- **By project** has each folder's new tokens per tool; **By chat** has every chat with its app, model, folder and the
+  parts. Subagents count toward their chat. `codex exec` starts a session per run, so its runs are one row per folder.
+- **Sources.** Claude Code: `~/.claude/projects/<folder>/<session>.jsonl` and `<session>/subagents/`. A streamed reply is
+  logged several times, and a forked chat copies earlier replies, so a call counts once per message id across all files, for
+  the oldest. Codex (desktop app, CLI, IDE): `~/.codex/sessions` and `archived_sessions`, from each reply's
+  `token_usage_record`, or in older files the change in the running `total_token_usage`.
+- **Not counted**, because nothing about it is stored on this PC: chats on the ChatGPT and Claude websites and in their
+  chat apps, and other programs' API use.
+- **Cost of reading.** Incremental: `.runs/usage-cache-2.json` keeps each file's byte offset and per-day, per-model sums.
+  The first read of a week of logs (often several GB) takes a few minutes; later ones a few seconds, every minute while
+  the page is open. It runs in a process of its own so the window stays responsive. Files untouched for 7 days are skipped.
+- **Command line:** `python usage.py [days] [--project]` prints the same totals and the latest limits.
 
 The numbers come from the clients' own logs and aren't checked against a billing page.

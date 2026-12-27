@@ -24,6 +24,23 @@ _ntdll.NtQuerySystemInformation.argtypes = [ctypes.c_ulong, ctypes.c_void_p, cty
 _ntdll.NtQuerySystemInformation.restype = ctypes.c_ulong
 
 
+class PerformanceInformation(ctypes.Structure):
+    _fields_ = [("cb", wintypes.DWORD)] + [
+        (name, ctypes.c_size_t) for name in (
+            "CommitTotal", "CommitLimit", "CommitPeak", "PhysicalTotal", "PhysicalAvailable",
+            "SystemCache", "KernelTotal", "KernelPaged", "KernelNonpaged", "PageSize")
+    ] + [(name, wintypes.DWORD) for name in ("HandleCount", "ProcessCount", "ThreadCount")]
+
+
+def memory_snapshot():
+    """GetPerformanceInfo reports page counts, without a resident subset for the paged pool."""
+    info = PerformanceInformation()
+    if not ctypes.windll.psapi.GetPerformanceInfo(ctypes.byref(info), ctypes.sizeof(info)):
+        raise ctypes.WinError()
+    return {"committed": info.CommitTotal * info.PageSize, "commit_limit": info.CommitLimit * info.PageSize,
+            "paged": info.KernelPaged * info.PageSize, "nonpaged": info.KernelNonpaged * info.PageSize}
+
+
 def _read(buffer, offset, kind):
     return kind.from_buffer(buffer, offset).value
 

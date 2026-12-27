@@ -64,7 +64,8 @@ and its approval settings, and clients use them for approvals rather than puttin
 | `worktree_sync.py` | Snapshots and three-way previews. |
 | `integrate.py`, `test_integrate.py` | `integrate`: the combined tree of several worktrees (object-only git); its pytest suite on a throwaway repo. |
 | `broker_state.py` | Shared registry for the dashboard, hooks and MCP (worktrees, sessions, runs). |
-| `dashboard.py`, `dashboard_ui.py` | The dashboard's pages and its look (palette, styles, cards, meters). |
+| `dashboard.py`, `dashboard_ui.py`, `resource_detail.py` | The dashboard's pages, its look (themes, styles, tables, meters, graphs) and the Machine page's expanded graph. |
+| `test_dashboard_theme.py` | pytest for the dashboard's themes: readable colours, the saved choice and switching in an open window. |
 | `windows.py`, `performance.py`, `gpu_adapters.py` | Window focus, memory, page file, disk and GPU counters; the Machine page's wording (`describe`). |
 | `test_machine.py` | pytest for the Machine page: room budgets, leftover helpers, page file and disk warnings, wording, the refresh failure line. |
 | `procs.py` | The whole process table (name, parent, working set, private commit, CPU time, start time) and the page files, one Windows call each. |
@@ -81,7 +82,7 @@ and its approval settings, and clients use them for approvals rather than puttin
 | `verify.py` | The `verify` tool: the configured checks (`project.json` `verify.checks`) for a worktree, two at a time. |
 | `capture_view.py` | Shapes UI captures (fit, crop, element, none) and reads their layout facts. |
 | `commit.py` | Path-only commits through a private index, one at a time per checkout. |
-| `usage.py` | Token usage per worktree and chat from Claude Code and Codex transcripts (the Usage page). |
+| `usage.py`, `test_usage.py` | Token usage of Claude Code and Codex per project and chat, from their transcripts (the Usage page); its pytest suite. |
 | `freshness.py` | Worktree drift (behind, overlap with main) and `worktree_update`'s safe merge. |
 | `housekeeping.py` | Prunes old run data once an hour while a broker is open; `python housekeeping.py` forces a pass. |
 | `project.json`, `project.example.json` | The project's description (template: `project.example.json`; see [Project configuration](configuration.md#project-configuration)). |

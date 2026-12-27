@@ -24,15 +24,21 @@ MEMORY_COUNTERS = {
 
 
 @lru_cache(maxsize=1)
-def adapters():
+def adapters(counter_luids):
+    # Windows can reassign LUIDs after a driver reset. Key DXGI's cache by the IDs PDH sees.
     return enumerate_adapters()
 
 
-def matched_adapters(usage):
+def matched_adapters(usage, process_luids=()):
     """Each GPU with its memory counters. DXGI can list one physical GPU under several LUIDs (an integrated GPU can
     show up several times, only one copy with counters); a copy without counters is dropped when a sibling with the
     same hardware id has them. Identical physical GPUs that each have counters stay separate."""
-    matched = [dict(adapter, usage=usage.get(adapter["luid"])) for adapter in adapters()]
+    luids = frozenset(usage).union(process_luids) - {None}
+    devices = adapters(luids)
+    if luids.difference(device["luid"] for device in devices):
+        # DXGI may still be catching up. Retry on the next sample even if PDH stays unchanged.
+        adapters.cache_clear()
+    matched = [dict(adapter, usage=usage.get(adapter["luid"])) for adapter in devices]
     counted = {adapter["hardware"] for adapter in matched if adapter["usage"] is not None}
     kept, seen = [], set()
     for adapter in matched:
@@ -152,6 +158,10 @@ def gpu_memory():
     except pdh.error:
         close_gpu_query()
         raise
+    if not any(values["GPU Adapter Memory", field] for field in GPU_FIELDS):
+        # CollectQueryData may succeed while the wildcard arrays have stopped updating.
+        # Keep any process readings from this sample and reopen the query next time.
+        close_gpu_query()
     return gpu_usage_from_instances(values)
 
 
@@ -509,15 +519,22 @@ def sample(rows):
 
     users = gpu_users(gpu_by_pid_adapter, table)
     gpus = section("GPU memory", lambda: [dict(adapter, users=users.get(adapter["luid"], []))
-                                          for adapter in matched_adapters(gpu)], [])
-    system = section("Memory counters", system_counters, {})
+                                          for adapter in matched_adapters(gpu, users)], [])
+    system = section("Memory counters", lambda: system_counters() or procs.memory_snapshot(), {})
     room = room_for(memory.available, system.get("committed"), system.get("commit_limit"))
-    room["editors_running"] = sum(1 for item in targets if item["kind"] == "Editor")
+    # The Windows sandbox can return a successful process scan limited to the launcher's children.
+    # The host System process (PID 4) is absent in that view.
+    if os.environ.get("CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY") and 4 not in table:
+        room["editors_running"] = None
+    else:
+        room["editors_running"] = sum(1 for item in targets if item["kind"] == "Editor")
     return {
         "total_ram": memory.total, "available_ram": memory.available,
         "gpus": gpus, "targets": targets, "system": system, "room": room, "errors": errors,
         "page_file": section("Page file", lambda: page_file_sample(memory.total), {}),
         "helpers": leftover_helpers(table),
+        "process_groups": [(name, group["count"], cpu_groups[name] if cpu else None, group["ws"], group["commit"])
+                           for name, group in groups.items()],
         "top": sorted(groups.items(), key=lambda item: item[1]["commit"], reverse=True)[:6],
         "cpu": machine_cpu, "logical_cpus": LOGICAL_CPUS,
         "top_cpu": sorted(cpu_groups.items(), key=lambda item: item[1], reverse=True)[:5] if cpu else [],
@@ -591,17 +608,22 @@ def describe(sample):
     else:
         out["room_short"] = "No room for another player or editor"
     out["room_level"] = "ok" if players else "warn"
+    if running is None:
+        out["room_short"] = "Restricted session: Unity and GPU readings may be missing"
+        out["capacity"] = out["room_short"] + "\nClose this window and run Open Dashboard.cmd from File Explorer."
+        out["room_level"] = "warn"
 
     top = "  ·  ".join(
         f"{name}{' ×' + str(group['count']) if group['count'] > 1 else ''} {group['commit'] / gib:.1f} GiB "
         f"({group['ws'] / gib:.1f} in RAM)" for name, group in sample.get("top", []))
-    busiest = "  ·  ".join(f"{name} {share:.0f}%" for name, share in sample.get("top_cpu", []))
     lines = [f"Largest process groups by reserved memory  ·  {top}"]
-    if busiest:
-        lines.append(f"Busiest process groups by CPU  ·  {busiest}")
     if system:
-        paged = (f"{system['paged'] / gib:.2f} GiB paged ({system['paged_resident'] / gib:.2f} in RAM)"
-                 if "paged" in system else f"{system['paged_resident'] / gib:.2f} GiB paged resident")
+        if "paged" in system:
+            paged = f"{system['paged'] / gib:.2f} GiB paged"
+            if "paged_resident" in system:
+                paged += f" ({system['paged_resident'] / gib:.2f} in RAM)"
+        else:
+            paged = f"{system['paged_resident'] / gib:.2f} GiB paged resident"
         lines.append(f"Kernel pools  ·  {system['nonpaged'] / gib:.2f} GiB nonpaged  ·  {paged}")
     out["consumers"] = "\n".join(lines)
 

@@ -1,7 +1,7 @@
 """The broker dashboard: the shared Unity editor, the AI chats and the machine at a glance. Run with pythonw.exe.
 
-Layout: a docked page rail on the left (Overview, Worktrees, Activity, Machine, Usage), a header
-with status chips, and a status bar. Overview answers "is the editor free, who is using it, does main compile,
+Layout: a docked page list on the left (Overview, Worktrees, Activity, Machine, Usage, and the theme menu), a header
+with status chips, and a status bar. Light, dark or Windows' own theme (dashboard_ui.py); the choice is kept in SETTINGS. Overview answers "is the editor free, who is using it, does main compile,
 which chats need me, is there memory to spare" on one screen. Activity is the broker's call log and the editor
 guard's actions, newest first, with slow, failed and cut-off calls marked (editor_holder.py's limits).
 
@@ -11,6 +11,7 @@ answers slowly), activity.jsonl / editor-guard.jsonl (Activity; every 3 s) and p
 Overview or Machine is showing). Nothing here starts a console program, so nothing flashes (README, Troubleshooting).
 """
 
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import json
@@ -26,11 +27,12 @@ from tkinter import ttk
 
 import dashboard_ui as ui
 import editor_state
-from broker_state import EDITOR_FILES, HERE, PROJECT_NAME, routes as configured_routes, REPOSITORY, STATE_PRIORITY, ai_status, read_json, snapshot, worktrees
+from broker_state import EDITOR_FILES, HERE, PROJECT_NAME, routes as configured_routes, REPOSITORY, STATE_PRIORITY, ai_status, read_json, snapshot, worktrees, write_json
 from session_control import inspect, pause, recover_next, resume, session_host
 from windows import confirm_focus, jump_to_window
 
 GIB = 1024 ** 3
+SETTINGS = HERE / ".runs" / "dashboard.json"  # {"theme": one of ui.THEME_CHOICES}
 GPU_USERS_ON_CARD = 4  # Machine page GPU cards: the biggest few processes, one line each
 
 
@@ -60,6 +62,14 @@ ACTIVE_STATES = {"Needs you", "Working", "Working? (quiet)", "Your turn", "Conne
 RECENT_SECONDS = 6 * 3600  # Overview also lists chats that stopped within this window
 IDLE_WORKTREE_SECONDS = 24 * 3600
 SLOW_CALL_SECONDS = 60
+
+
+def saved_theme():
+    try:
+        choice = read_json(SETTINGS).get("theme")
+    except (OSError, ValueError, AttributeError):
+        choice = None
+    return choice if choice in ui.THEME_CHOICES else "Match Windows"
 
 
 def ago(timestamp, now=None):
@@ -104,13 +114,49 @@ def tail_jsonl(path, max_bytes=262144):
     return rows
 
 
+class ActivitySampler:
+    """Runs on its own thread so the one-second CPU baseline is independent of the process table."""
+
+    def __init__(self):
+        from gpu_activity import GpuActivity
+
+        self.gpu = GpuActivity()
+        self.previous = None
+
+    def read(self):
+        import psutil
+
+        stamp = time.monotonic()
+        cpu = psutil.cpu_percent(interval=None)
+        processors = psutil.cpu_percent(interval=None, percpu=True)
+        memory = psutil.virtual_memory()
+        values = {"memory": 100 * (memory.total - memory.available) / memory.total}
+        continuous = self.previous is not None and stamp - self.previous <= 2.5
+        self.previous = stamp
+        if continuous:
+            values["cpu"] = cpu
+            values.update({("cpu", f"Logical processor {index}"): load for index, load in enumerate(processors)})
+        try:
+            activity = self.gpu.sample()
+        except Exception as error:
+            return stamp, values, f"GPU activity unavailable: {error}"
+        if continuous:
+            values.update(activity)
+            values.update(self.gpu.engine_values)
+        return stamp, values, ""
+
+
 class Dashboard:
     def __init__(self, root):
         self.root = root
-        self.fonts = ui.apply(root)
+        self.theme = tk.StringVar(value=saved_theme())
         self.rows = {}
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.controls = ThreadPoolExecutor(max_workers=1)
+        self.activity_sampler = ActivitySampler()
+        self.graph_executor = ThreadPoolExecutor(max_workers=1)
+        self.graph_future = None
+        self.performance_timer = None
         self.performance_executor = ThreadPoolExecutor(max_workers=1)
         self.editor_executor = ThreadPoolExecutor(max_workers=1)
         self.editor_future = self.future = self.performance_future = self.control_task = None
@@ -134,54 +180,83 @@ class Dashboard:
         self.search = tk.StringVar()
         self.activity_filter = tk.StringVar(value="All calls")
         self.usage_period = tk.StringVar(value="Today")
+        self.usage_scope = tk.StringVar(value="All projects")
         self.usage_executor = ThreadPoolExecutor(max_workers=1)
         self.usage_future, self.usage_data = None, None
         # Activity: the logs are parsed only when their size or mtime changes, and the table is rebuilt only while the
         # Activity page is showing (the rail badge needs just the failure times).
-        self.activity_signature, self.activity_shown = None, None
+        self.activity_signature, self.activity_shown, self.recent_shown = None, None, None
         self.activity_events, self.activity_calls, self.activity_problems = [], [], []
+        self.page = None
+        self.search.trace_add("write", lambda *_: self.update_rows(list(self.rows.values())))
 
+        ui.use_theme(ui.resolve_theme(self.theme.get()))
+        self.fonts = ui.apply(root)
+        ui.window_icon(root)
         root.title(f"Worktree Broker for Unity  ·  {PROJECT_NAME}")
-        root.geometry(f"{ui.px(1240)}x{ui.px(780)}")
+        height = min(ui.px(880), root.winfo_screenheight() - ui.px(90))
+        root.geometry(f"{ui.px(1240)}x{height}")
         root.minsize(ui.px(980), ui.px(600))
         root.protocol("WM_DELETE_WINDOW", self.close)
 
-        self.rail = ui.NavRail(root, self.fonts["icons"], self.show_page, PROJECT_NAME)
-        self.rail.pack(side="left", fill="y")
-        main = ttk.Frame(root)
-        main.pack(side="left", fill="both", expand=True)
-        self.build_header(main)
-        self.build_status_bar(main)
-        self.stack = ttk.Frame(main, padding=(ui.px(24), ui.px(4), ui.px(24), ui.px(12)))
-        self.stack.pack(fill="both", expand=True)
-        self.pages = {}
-        for key, label, glyph, fallback, builder in (
-            ("overview", "Overview", "", "⌂", self.build_overview),
-            ("worktrees", "Worktrees", "", "▤", self.build_worktrees),
-            ("activity", "Activity", "", "↻", self.build_activity),
-            ("machine", "Machine", "", "▦", self.build_machine),
-            ("usage", "Usage", "", "Σ", self.build_usage),
-        ):
-            page = ttk.Frame(self.stack)
-            self.pages[key] = page
-            self.rail.add(key, label, glyph, fallback)
-            builder(page)
-        self.rail.footer(self.freshness)
-        self.page = None
+        self.build_window()
         self.show_page("overview")
 
         self.update_buttons()
         self.poll()
         self.poll_editor()
         self.poll_activity()
-        self.poll_performance()
+        self.poll_graphs()
         self.poll_usage()
         self.tick()
+
+    def build_window(self):
+        self.rail = ui.NavRail(self.root, self.show_page, PROJECT_NAME)
+        self.rail.pack(side="left", fill="y")
+        main = ttk.Frame(self.root)
+        main.pack(side="left", fill="both", expand=True)
+        self.build_header(main)
+        self.build_status_bar(main)
+        self.stack = ttk.Frame(main, padding=(ui.px(28), ui.px(4), ui.px(28), ui.px(14)))
+        self.stack.pack(fill="both", expand=True)
+        self.pages = {}
+        for key, label, builder in (("overview", "Overview", self.build_overview),
+                                    ("worktrees", "Worktrees", self.build_worktrees),
+                                    ("activity", "Activity", self.build_activity),
+                                    ("machine", "Machine", self.build_machine),
+                                    ("usage", "Usage", self.build_usage)):
+            page = ttk.Frame(self.stack)
+            self.pages[key] = page
+            self.rail.add(key, label)
+            builder(page)
+        self.rail.footer(self.freshness, self.theme, self.choose_theme)
+
+    def choose_theme(self):
+        self.rail.theme_button.configure(text=f"Theme: {self.theme.get()}")
+        try:
+            write_json(SETTINGS, {"theme": self.theme.get()})
+        except OSError as error:
+            self.message.set(f"The theme is used now but couldn't be saved: {error}")
+        self.set_theme()
+
+    def set_theme(self):
+        """Show the chosen theme in the open window; nothing else about it changes."""
+        name = ui.resolve_theme(self.theme.get())
+        if name == ui.THEME:
+            return
+        ui.use_theme(name)
+        ui.apply(self.root)
+        ui.style_title_bar(self.root)
+        ui.recolour(self.root)
+        # Texts and meters coloured by their figures take their colours from the data again.
+        if self.last_sample:
+            self.render_performance(self.last_sample)
+        self.show_editor()
 
     # ---------------------------------------------------------------- frame
 
     def build_header(self, parent):
-        header = ttk.Frame(parent, padding=(ui.px(24), ui.px(18), ui.px(24), ui.px(10)))
+        header = ttk.Frame(parent, padding=(ui.px(28), ui.px(18), ui.px(28), ui.px(12)))
         header.pack(fill="x")
         self.page_title = ttk.Label(header, text="", style="PageTitle.TLabel")
         self.page_title.pack(side="left")
@@ -201,12 +276,15 @@ class Dashboard:
             chip.bind("<Button-1>", lambda _, page=page: self.show_page(page))
 
     def build_status_bar(self, parent):
-        bar = tk.Frame(parent, background=ui.CARD, highlightthickness=1, highlightbackground=ui.BORDER)
+        bar = ui.themed(tk.Frame(parent), background="CARD")
         bar.pack(side="bottom", fill="x")
-        tk.Label(bar, textvariable=self.message, background=ui.CARD, foreground=ui.MUTED, anchor="w",
-                 font=(self.fonts["ui"], 9), padx=ui.px(24), pady=ui.px(6)).pack(side="left", fill="x", expand=True)
+        ui.themed(tk.Frame(bar, height=ui.px(1)), background="BORDER").pack(side="top", fill="x")
+        ui.themed(tk.Label(bar, textvariable=self.message, anchor="w", font=(self.fonts["ui"], 9), padx=ui.px(28),
+                           pady=ui.px(6)), background="CARD", foreground="MUTED").pack(side="left", fill="x", expand=True)
 
     def show_page(self, key):
+        if self.page == "machine":
+            self.close_resource()
         if self.page == key:
             return
         if self.page:
@@ -214,7 +292,7 @@ class Dashboard:
         self.page = key
         self.pages[key].pack(fill="both", expand=True)
         self.rail.select(key)
-        # Overview's summary sentence says what the chips say; the chips are for the other pages.
+        # Overview's status cells say what the chips say; the chips are for the other pages.
         if key == "overview":
             self.chips.pack_forget()
         else:
@@ -223,43 +301,65 @@ class Dashboard:
                                         "machine": "Machine", "usage": "Token usage"}[key])
         if key in {"overview", "machine"}:
             self.poll_performance()
+        if key == "machine":
+            self.draw_graphs()
         if key == "usage":
             self.poll_usage(reschedule=False)
-        if key == "activity":
+        if key in {"activity", "overview"}:
             self.poll_activity(reschedule=False)
 
     # ---------------------------------------------------------------- overview
 
     def build_overview(self, page):
         """Overview answers, top to bottom: does anything need me, who is doing what, can I use the editor or start
-        a player. One summary sentence, the chats, then the editor and memory in two small cards."""
-        self.summary = tk.Label(page, text="Checking…", anchor="w", justify="left", padx=ui.px(16), pady=ui.px(12),
-                                font=(self.fonts["display"], 13))
-        self.summary.pack(fill="x", pady=(0, ui.px(12)))
-        self.summary.bind("<Configure>", lambda event: self.summary.configure(
-            wraplength=max(ui.px(300), event.width - ui.px(32))))
-        self.summary_parts = {"chats": None, "editor": None, "room": None}
+        a player. Three status cells, the chats, then the editor and memory side by side."""
+        self.overview_view = ui.ScrollPage(page, width=ui.px(700))
+        page = self.overview_view.page
+        cells = ttk.Frame(page)
+        cells.pack(fill="x", pady=(0, ui.px(20)))
+        cells.columnconfigure((0, 1, 2), weight=1, uniform="status")
+        self.status_cells = {}
+        for column, (key, target) in enumerate((("chats", "worktrees"), ("editor", "activity"), ("room", "machine"))):
+            cell = ui.StatusCell(cells, self.fonts["display"], lambda target=target: self.show_page(target))
+            cell.grid(row=0, column=column, sticky="nsew", padx=(ui.px(14) if column else 0, 0))
+            self.status_cells[key] = cell
 
-        bottom = ttk.Frame(page)
-        bottom.pack(side="bottom", fill="x", pady=(ui.px(12), 0))
-        bottom.columnconfigure((0, 1), weight=1, uniform="overview")
-
-        chats = ui.Card(page, "AI chats")
-        chats.pack(fill="both", expand=True)
+        chats = ui.Card(page, "Chats")
+        chats.pack(fill="x")
         self.chats_count = ttk.Label(chats.header, text="", style="CardMuted.TLabel")
         self.chats_count.pack(side="right")
         frame, self.chat_tree = ui.scrolled_tree(chats, (
-            ("state", "State", 120, "w"), ("chat", "Chat", 320, "w"), ("worktree", "Worktree", 150, "w"),
-            ("unity", "Last Unity call", 220, "w"), ("when", "Updated", 100, "w")), show="headings", stretch="chat")
-        frame.pack(fill="both", expand=True)
+            ("chat", "Chat", 210, "w"), ("state", "State", 110, "w"), ("worktree", "Worktree", 110, "w"),
+            ("unity", "Last Unity call", 190, "w"), ("when", "Updated", 80, "w")), height=3, show="headings",
+            marks="state")
+        frame.pack(fill="x")
         self.chat_empty = ttk.Label(chats, text="No AI chat is active. Chats appear here as soon as they connect "
                                     "to the broker or a hook reports.", style="CardMuted.TLabel")
         self.chat_tree.bind("<Double-1>", self.open_chat_worktree)
 
+        # What the chats have been doing on the left; the two things they share, the editor and the machine, on the right.
+        lower = ttk.Frame(page)
+        lower.pack(fill="both", expand=True, pady=(ui.px(22), 0))
+        lower.columnconfigure(0, weight=3, uniform="overview")
+        lower.columnconfigure(1, weight=2, uniform="overview")
+        lower.rowconfigure(0, weight=1)
+        recent = ui.Card(lower, "Recent calls")
+        recent.grid(row=0, column=0, sticky="nsew", padx=(0, ui.px(28)))
+        self.recent_summary = ttk.Label(recent.header, text="", style="CardMuted.TLabel")
+        self.recent_summary.pack(side="right")
+        frame, self.recent_tree = ui.scrolled_tree(recent, (
+            ("time", "Time", 74, "w"), ("tool", "Tool or event", 105, "w"), ("worktree", "Worktree", 85, "w"),
+            ("took", "Took", 56, "e"), ("result", "Result", 80, "w")), height=3, show="headings",
+            stretch=("tool", "worktree", "result"), marks="result")
+        frame.pack(fill="both", expand=True)
+        self.recent_tree.bind("<Double-1>", lambda _: self.show_page("activity"))
+        side = ttk.Frame(lower)
+        side.grid(row=0, column=1, sticky="nsew")
+
         # The editor: a pill for its state, then only the lines that say something (a running call, a lease, Play
         # mode, a broken compile). Free and idle is the pill, the compile line and when it was last used.
-        editor = ui.Card(bottom, "Shared editor")
-        editor.grid(row=0, column=0, sticky="nsew", padx=(0, ui.px(12)))
+        editor = ui.Card(side, "Shared editor")
+        editor.pack(fill="x")
         self.editor_pill = ui.Pill(editor.header, "Checking…")
         self.editor_pill.pack(side="left", padx=(ui.px(10), 0))
         self.free_button = ttk.Button(editor.header, text="Free the editor", style="Danger.TButton",
@@ -280,8 +380,8 @@ class Dashboard:
                                                 for value, _ in self.editor_rows.values()])
 
         # Memory: what can be started, then RAM, reserved memory and the discrete GPU. The rest is on Machine.
-        machine = ui.Card(bottom, "Memory")
-        machine.grid(row=0, column=1, sticky="nsew")
+        machine = ui.Card(side, "Machine")
+        machine.pack(fill="x", pady=(ui.px(22), 0))
         self.room_line = ttk.Label(machine, text="Sampling…", style="Value.TLabel", font=(self.fonts["ui"], 10, "bold"),
                                    wraplength=ui.px(420), justify="left")
         self.room_line.pack(anchor="w", pady=(0, ui.px(8)))
@@ -290,28 +390,17 @@ class Dashboard:
         self.sample_error = ttk.Label(machine, text="", style="Error.TLabel", wraplength=ui.px(420), justify="left")
         self.overview_meters = {}
         for key in ("ram", "commit", "gpu"):
-            row = ttk.Frame(machine, style="Card.TFrame")
-            label = ttk.Label(row, text="", style="CardMuted.TLabel")
-            label.pack(anchor="w")
-            meter = ui.Meter(row, height=8)
-            meter.pack(fill="x", pady=(ui.px(3), ui.px(8)))
-            row.pack(fill="x")
-            self.overview_meters[key] = (row, label, meter)
+            row = ui.MeterRow(machine)
+            row.pack(fill="x", pady=(0, ui.px(10)))
+            self.overview_meters[key] = row
         machine.bind("<Configure>", lambda event: [label.configure(wraplength=max(ui.px(200), event.width - ui.px(40)))
                                                    for label in (self.room_line, self.machine_warning,
                                                                  self.sample_error)])
+        self.overview_view.watch()
 
-    def show_summary(self, part=None, text=None, level=None):
-        """The sentence at the top of Overview: chats, editor, room. Its colour is the most urgent part's."""
-        if part:
-            self.summary_parts[part] = (text, level)
-        parts = [value for value in self.summary_parts.values() if value]
-        order = ["needs", "error", "warn", "turn", "working", "ok", "idle"]
-        worst = min((level for _, level in parts), key=lambda level: order.index(level) if level in order else 99,
-                    default="idle")
-        fg, bg = ui.STATES.get(worst, ui.STATES["idle"])
-        self.summary.configure(text="   ·   ".join(text for text, _ in parts) or "Checking…", foreground=fg,
-                               background=bg)
+    def show_summary(self, part, text, level, detail=""):
+        """One of the status cells at the top of Overview: chats, editor or room."""
+        self.status_cells[part].set(text, level, detail)
 
     def show_editor(self):
         state = self.editor
@@ -405,16 +494,18 @@ class Dashboard:
         elif not can_free:
             self.free_button.pack_forget()
 
+        detail = f"Last used {ago(state['last_use'], now)}" if state["last_use"] else "Not used yet"
         if broken:
-            self.show_summary("editor", "Main doesn't compile", "error")
+            self.show_summary("editor", "Main doesn't compile", "error", "The editor runs the last good build")
         elif holder:
-            self.show_summary("editor", f"Editor in use by {holder['client']}", "working")
+            self.show_summary("editor", f"Editor in use by {holder['client']}", "working",
+                              f"{holder['tool']} for {span(now - holder['since'])}")
         elif held:
-            self.show_summary("editor", f"Editor leased by {held['holder']}", "turn")
+            self.show_summary("editor", f"Editor leased by {held['holder']}", "turn", held["reason"])
         else:
             self.show_summary("editor", {"Free": "Editor free", "Not answering": "Editor not answering",
                                          "Compiling": "Editor compiling", "In Play mode": "Editor in Play mode"}[word],
-                              "warn" if kind in {"warn", "stopped"} else "ok")
+                              "warn" if kind in {"warn", "stopped"} else "ok", play_text or detail)
 
     def all_chats(self):
         chats = []
@@ -443,7 +534,7 @@ class Dashboard:
         self.chat_tree.delete(*self.chat_tree.get_children())
         for chat in chats:
             self.chat_tree.insert("", "end", iid="ov:" + chat["id"], values=(
-                f"●  {chat['state']}", self.chat_name(chat), chat["worktree"], self.unity_text(chat, now),
+                self.chat_name(chat), ui.state_text(chat["state"]), chat["worktree"], self.unity_text(chat, now),
                 ago(chat["updated_at"], now)), tags=(ui.state_key(chat["state"]),))
         if chats:
             self.chat_empty.pack_forget()
@@ -454,18 +545,23 @@ class Dashboard:
             word = "working" if chat["state"].startswith("Working") else chat["state"].lower()
             counts[word] = counts.get(word, 0) + 1
         self.chats_count.configure(text="  ·  ".join(f"{count} {word}" for word, count in counts.items()))
+        # As tall as its chats, up to what leaves room for the sections below; more chats scroll.
+        room = (self.pages["overview"].winfo_height() - ui.px(530)) // ui.px(32) if hasattr(self, "pages") else 0
+        height = max(3, min(len(chats), max(5, room)))
+        if int(self.chat_tree.cget("height")) != height:
+            self.chat_tree.configure(height=height)
         needs = counts.get("needs you", 0)
         working = counts.get("working", 0)
         if needs:
             self.chip_chats.set(f"{needs} need{'s' if needs == 1 else ''} you", "needs")
             self.show_summary("chats", f"{needs} chat{'s' if needs > 1 else ''} need{'s' if needs == 1 else ''} you",
-                              "needs")
+                              "needs", ", ".join(self.chat_name(chat) for chat in chats if chat["state"] == "Needs you"))
         elif working:
             self.chip_chats.set(f"{working} working", "working")
-            self.show_summary("chats", f"Nothing needs you ({working} working)", "ok")
+            self.show_summary("chats", "Nothing needs you", "ok", f"{working} working")
         else:
             self.chip_chats.set(f"{len(chats)} chats" if chats else "No active chats", "idle")
-            self.show_summary("chats", "Nothing needs you", "ok")
+            self.show_summary("chats", "Nothing needs you", "ok", "No chat is working")
         # The rail badge is for what needs you; how many are working is the chip's job.
         self.rail.badge("worktrees", str(needs) if needs else "", "needs")
 
@@ -497,8 +593,6 @@ class Dashboard:
         toolbar.pack(fill="x", pady=(0, ui.px(10)))
         entry = ttk.Entry(toolbar, textvariable=self.search, width=34)
         entry.pack(side="left")
-        entry.insert(0, "")
-        self.search.trace_add("write", lambda *_: self.update_rows(list(self.rows.values())))
         ttk.Label(toolbar, text="  Filter by name or branch", style="Muted.TLabel").pack(side="left")
         ttk.Checkbutton(toolbar, text="Show idle worktrees", variable=self.show_idle,
                         command=lambda: self.update_rows(list(self.rows.values()))).pack(side="left", padx=(ui.px(18), 0))
@@ -507,12 +601,12 @@ class Dashboard:
         self.worktree_count = ttk.Label(toolbar, text="", style="Muted.TLabel")
         self.worktree_count.pack(side="right", padx=(0, ui.px(12)))
 
-        card = ui.Card(page, padding=ui.px(1))
+        card = ui.Card(page)
         card.pack(fill="both", expand=True)
-        columns = (("#0", "Worktree / chat", 270, "w"), ("branch", "Branch, or the chat's last Unity call", 300, "w"),
-                   ("ai", "State", 150, "w"), ("last_seen", "Last activity", 120, "w"),
-                   ("window", "Unity window", 110, "w"))
-        frame, self.tree = ui.scrolled_tree(card, columns, stretch="branch")
+        columns = (("#0", "Worktree / chat", 220, "w"), ("branch", "Branch, or the chat's last Unity call", 230, "w"),
+                   ("ai", "State", 110, "w"), ("last_seen", "Last activity", 90, "w"),
+                   ("window", "Unity window", 84, "w"))
+        frame, self.tree = ui.scrolled_tree(card, columns, marks="ai")
         frame.pack(fill="both", expand=True)
         self.column_titles = {key: title for key, title, *_ in columns}
         for key in self.column_titles:
@@ -522,7 +616,7 @@ class Dashboard:
         self.tree.bind("<Double-1>", self.double_click)
         self.tree.bind("<Return>", lambda _: self.jump())
 
-        details = ui.Card(page, padding=ui.px(14))
+        details = ui.Card(page, padding=ui.px(14), border=True)
         details.pack(fill="x", pady=(ui.px(12), 0))
         top = ttk.Frame(details, style="Card.TFrame")
         top.pack(fill="x")
@@ -588,7 +682,7 @@ class Dashboard:
             key = row["path"]
             status = ai_status(row["chats"])
             title = f"{row['name']}   ·   Main Unity" if row.get("is_main") else row["name"]
-            values = (row["branch"], f"●  {status}" if row["chats"] else status, ago(self.last_seen(row), now),
+            values = (row["branch"], ui.state_text(status) if row["chats"] else status, ago(self.last_seen(row), now),
                       ", ".join(item["kind"] for item in row["windows"]) or "—")
             tags = (ui.state_key(status) if row["chats"] else "muted",)
             if self.tree.exists(key):
@@ -603,7 +697,7 @@ class Dashboard:
                     continue
                 child = "chat:" + chat["id"]
                 children.discard(child)
-                details = (self.unity_text(chat, now), chat["state"], ago(chat["updated_at"], now), "")
+                details = (self.unity_text(chat, now), ui.state_text(chat["state"]), ago(chat["updated_at"], now), "")
                 tag = (ui.state_key(chat["state"]),)
                 if self.tree.exists(child):
                     self.tree.item(child, text=self.chat_name(chat), values=details, tags=tag)
@@ -662,7 +756,7 @@ class Dashboard:
         row, chat = self.selected_row(), self.selected_chat()
         if row is None:
             self.detail_title.configure(text="Select a worktree or chat")
-            self.detail_pill.configure(text="", background=ui.CARD)
+            self.detail_pill.set("")
             self.detail_text.configure(text="Double-click a row with a Unity window to bring it forward.")
         elif chat is not None:
             self.detail_title.configure(text=f"{self.chat_name(chat)} in {row['name']}")
@@ -715,12 +809,13 @@ class Dashboard:
         box.bind("<<ComboboxSelected>>", lambda _: self.poll_activity(reschedule=False))
         self.activity_summary = ttk.Label(toolbar, text="", style="Muted.TLabel")
         self.activity_summary.pack(side="left", padx=(ui.px(16), 0))
-        card = ui.Card(page, padding=ui.px(1))
+        card = ui.Card(page)
         card.pack(fill="both", expand=True)
         frame, self.activity_tree = ui.scrolled_tree(card, (
             ("time", "Time", 90, "w"), ("who", "Chat", 130, "w"), ("worktree", "Worktree", 170, "w"),
             ("tool", "Tool or event", 200, "w"), ("took", "Took", 80, "e"), ("result", "Result", 300, "w")),
-            show="headings", stretch="result")
+            show="headings",
+            stretch=("worktree", "tool", "result"), marks="result")
         frame.pack(fill="both", expand=True)
         ttk.Label(page, text="Every broker call is logged (no arguments or results). Calls are cut off at their "
                   "limit: 4 min by default, longer for tests, builds and refreshes.", style="Muted.TLabel").pack(
@@ -776,6 +871,15 @@ class Dashboard:
         self.activity_events, self.activity_calls = events, calls
         self.activity_problems = [event["time"] for event in events if event["kind"] == "error" and not event["guard"]]
 
+    @staticmethod
+    def event_time(event, now):
+        stamp = datetime.fromtimestamp(event["time"])
+        return stamp.strftime("%H:%M:%S") if now - event["time"] < 86400 else stamp.strftime("%d %b %H:%M")
+
+    @staticmethod
+    def event_tag(event):
+        return "quiet" if event["kind"] == "warn" else event["kind"]  # "warn" would tint the whole row
+
     def fill_activity(self):
         signature = []
         for path in self.activity_files():
@@ -791,6 +895,14 @@ class Dashboard:
         now = time.time()
         problems = sum(1 for stamp in self.activity_problems if now - stamp < 3600)
         self.rail.badge("activity", str(problems) if problems else "", "error")
+        if self.page == "overview" and self.recent_shown != signature:
+            self.recent_tree.delete(*self.recent_tree.get_children())
+            for event in self.activity_events[:40]:
+                self.recent_tree.insert("", "end", values=(self.event_time(event, now), event["tool"], event["worktree"],
+                                                           event["took"], ui.state_text(event["result"])),
+                                        tags=(self.event_tag(event),))
+            self.recent_shown = signature
+        self.recent_summary.configure(text=f"{problems} failed in the last hour" if problems else "")
         if self.page != "activity":
             return
         events, mode = self.activity_events, self.activity_filter.get()
@@ -802,11 +914,8 @@ class Dashboard:
             tree = self.activity_tree
             tree.delete(*tree.get_children())
             for event in shown:
-                stamp = datetime.fromtimestamp(event["time"])
-                when = stamp.strftime("%H:%M:%S") if now - event["time"] < 86400 else stamp.strftime("%d %b %H:%M")
-                tags = [event["kind"] if event["kind"] != "ok" else "muted" if not event["editor"] else ""]
-                tree.insert("", "end", values=(when, event["who"], event["worktree"], event["tool"], event["took"],
-                                               event["result"]), tags=[tag for tag in tags if tag])
+                tree.insert("", "end", values=(self.event_time(event, now), event["who"], event["worktree"], event["tool"], event["took"],
+                                               ui.state_text(event["result"])), tags=(self.event_tag(event),))
             self.activity_shown = (signature, mode)
         # The summary is about the last hour, so it is recounted every poll (cheap: no parsing, no table rebuild).
         hour = [event for event in events if now - event["time"] < 3600 and not event["guard"]]
@@ -821,59 +930,72 @@ class Dashboard:
 
     USAGE_PERIODS = {"Today": 1, "Last 2 days": 2, "Last 7 days": 7}
 
+    USAGE_TOOLS = {"claude": "Claude Code", "codex": "ChatGPT (Codex)"}
+
     def build_usage(self, page):
+        self.usage_view = ui.ScrollPage(page, width=ui.px(1020))
+        page = self.usage_view.page
         toolbar = ttk.Frame(page)
         toolbar.pack(fill="x", pady=(0, ui.px(10)))
-        box = ttk.Combobox(toolbar, textvariable=self.usage_period, state="readonly", width=14,
-                           values=tuple(self.USAGE_PERIODS))
-        box.pack(side="left")
-        box.bind("<<ComboboxSelected>>", lambda _: self.render_usage())
-        self.usage_summary = ttk.Label(toolbar, text="Reading transcripts (the first read of a week takes a minute or two)",
+        for variable, values, width in ((self.usage_period, tuple(self.USAGE_PERIODS), 14),
+                                        (self.usage_scope, ("All projects", PROJECT_NAME), 22)):
+            box = ttk.Combobox(toolbar, textvariable=variable, state="readonly", width=width, values=values)
+            box.pack(side="left", padx=(0, ui.px(8)))
+            box.bind("<<ComboboxSelected>>", lambda _: self.render_usage())
+        self.usage_summary = ttk.Label(toolbar, text="Reading transcripts (the first time takes a few minutes)",
                                        style="Muted.TLabel")
-        self.usage_summary.pack(side="left", padx=(ui.px(16), 0))
+        self.usage_summary.pack(side="left", padx=(ui.px(8), 0))
+        # One card per tool: each has its own plan, and their tokens aren't worth the same.
         top = ttk.Frame(page)
-        top.pack(fill="x", pady=(0, ui.px(12)))
-        top.columnconfigure((0, 1, 2), weight=1, uniform="usage")
+        top.pack(fill="x", pady=(0, ui.px(18)))
+        top.columnconfigure((0, 1), weight=1, uniform="usage")
         self.usage_cards = {}
-        for column, (key, title) in enumerate((("total", "Tokens in this period"), ("claude", "Claude plan limit"),
-                                               ("codex", "Codex plan limit"))):
-            card = ui.Card(top, title)
-            card.grid(row=0, column=column, sticky="nsew", padx=(0 if column == 0 else 12, 0))
-            big = ttk.Label(card, text="—", style="CardTitle.TLabel")
-            big.pack(anchor="w")
-            text = ttk.Label(card, text="", style="CardMuted.TLabel", wraplength=ui.px(250), justify="left")
-            text.pack(anchor="w", pady=(ui.px(4), 0))
-            meter = ui.Meter(card, height=10)
-            if key != "total":
-                meter.pack(fill="x", pady=(ui.px(8), 0))
-            self.usage_cards[key] = (big, text, meter)
-        card = ui.Card(page, "By worktree", padding=ui.px(1))
-        card.pack(fill="x", pady=(0, ui.px(12)))
+        for column, (key, title) in enumerate(self.USAGE_TOOLS.items()):
+            card = ui.Card(top, title, border=True)
+            card.grid(row=0, column=column, sticky="nsew", padx=(ui.px(14) if column else 0, 0))
+            figure = ttk.Frame(card, style="Card.TFrame")
+            figure.pack(fill="x")
+            big = ttk.Label(figure, text="—", style="Figure.TLabel")
+            big.pack(side="left")
+            ttk.Label(figure, text="new tokens", style="CardMuted.TLabel").pack(side="left", padx=(ui.px(6), 0),
+                                                                             pady=(ui.px(8), 0))
+            detail = ttk.Label(card, text="", style="CardMuted.TLabel", justify="left")
+            detail.pack(anchor="w", pady=(ui.px(2), 0))
+            limit = ui.MeterRow(card)
+            limit.pack(fill="x", pady=(ui.px(12), 0))
+            self.usage_cards[key] = (big, detail, limit)
+        card = ui.Card(page, "By project")
+        card.pack(fill="x", pady=(0, ui.px(18)))
         frame, self.usage_worktrees = ui.scrolled_tree(card, (
-            ("worktree", "Worktree", 260, "w"), ("total", "Total", 90, "e"), ("input", "New input", 90, "e"),
-            ("write", "Cache writes", 100, "e"), ("read", "Cache reads", 100, "e"), ("output", "Output", 80, "e"),
-            ("chats", "Chats", 60, "e")), height=3, show="headings", stretch="worktree")
-        frame.pack(fill="both", expand=True)
-        card = ui.Card(page, "By chat", padding=ui.px(1))
+            ("worktree", "Folder", 260, "w"), ("claude", "Claude Code", 100, "e"), ("codex", "ChatGPT (Codex)", 130, "e"),
+            ("read", "Cache reads", 100, "e"), ("calls", "Calls", 70, "e"), ("chats", "Chats", 60, "e")),
+            height=3, show="headings")
+        frame.pack(fill="x")
+        card = ui.Card(page, "By chat")
         card.pack(fill="both", expand=True)
         frame, self.usage_chats = ui.scrolled_tree(card, (
-            ("chat", "Chat", 210, "w"), ("worktree", "Worktree", 110, "w"),
-            ("total", "Total", 70, "e"), ("write", "Cache writes", 90, "e"), ("output", "Output", 65, "e"),
-            ("images", "Images", 60, "e"), ("calls", "Calls", 50, "e"), ("last", "Last call", 105, "w")),
-            show="headings", stretch="chat")
+            ("chat", "Chat", 160, "w"), ("tool", "App", 72, "w"), ("model", "Model", 120, "w"),
+            ("worktree", "Folder", 105, "w"), ("new", "New tokens", 90, "e"), ("write", "Cache writes", 95, "e"),
+            ("read", "Cache reads", 90, "e"), ("output", "Output", 62, "e"), ("images", "Images", 62, "e"),
+            ("calls", "Calls", 62, "e"), ("last", "Last call", 104, "w")), height=3, show="headings",
+            stretch=("chat", "model", "worktree"))
         frame.pack(fill="both", expand=True)
-        ttk.Label(page, text=f"Exact counts from Claude Code's and Codex's own transcripts ({PROJECT_NAME} folders only; "
-                  "subagents count toward their chat). Cache reads are cheap; new input, cache writes and output are "
-                  "what use a plan up. Claude logs only the moment a limit is hit, not how much of it is used.",
-                  style="Muted.TLabel", wraplength=ui.px(900), justify="left").pack(anchor="w", pady=(ui.px(8), 0))
+        note = ttk.Label(page, text="New tokens are input, cache writes and output. Cache reads are the chat's earlier "
+                         "messages sent again with every call: many, but cheap. Counted from Claude Code's and Codex's own "
+                         "records on this PC, subagents included. Chats on the ChatGPT and Claude websites and apps aren't "
+                         "recorded here, so they can't be counted.", style="Muted.TLabel", justify="left")
+        note.pack(anchor="w", fill="x", pady=(ui.px(8), 0))
+        note.bind("<Configure>", lambda event: note.configure(wraplength=max(ui.px(300), event.width)))
+        self.usage_view.watch()
 
     def usage_paths(self):
         return [row["path"] for row in self.worktree_cache] or [str(REPOSITORY)]
 
     def poll_usage(self, reschedule=True):
-        if self.usage_future is None:
+        # Once at the start, so the long first scan is under way, then only while the page is showing.
+        if self.usage_future is None and (self.page == "usage" or self.usage_data is None):
             import usage
-            self.usage_future = self.usage_executor.submit(usage.refresh, self.usage_paths())
+            self.usage_future = self.usage_executor.submit(usage.refresh_apart)
             self.root.after(300, self.finish_usage)
         if reschedule:
             self.root.after(60000, self.poll_usage)
@@ -900,98 +1022,103 @@ class Dashboard:
         import usage
         if self.usage_data is None:
             return
-        paths = self.usage_paths()
-        report = usage.summarize(self.usage_data, paths, self.USAGE_PERIODS.get(self.usage_period.get(), 1))
-        short = usage.short
-        main = str(REPOSITORY).lower()
-
-        def name(path):
-            # Codex worktrees all end in ...\<id>\<project>, so name them by their folder: "codex 857f".
-            path = Path(str(path))
-            if str(path).lower() == main:
-                return f"{PROJECT_NAME} (main)"
-            if path.name.lower() == REPOSITORY.name.lower() and path.parent.name:
-                return ("codex " if ".codex" in str(path).lower() else "") + path.parent.name
-            return path.name or str(path)
-
-        now = time.time()
-        totals = [sum(sums[index] for sums in report["worktrees"].values()) for index in range(4)]
-        big, text, meter = self.usage_cards["total"]
-        big.configure(text=short(sum(totals)))
-        text.configure(text=f"{short(totals[0] + totals[1] + totals[3])} without cache reads\n"
-                            f"input {short(totals[0])} · cache writes {short(totals[1])}\noutput {short(totals[3])}")
-
-        big, text, meter = self.usage_cards["claude"]
-        claude = report["limits"].get("claude")
-        if claude:
-            resets = claude.get("resetsAt") or 0
-            kind = (claude.get("rateLimitType") or "plan").replace("_", "-")
-            if resets > now:
-                big.configure(text=f"{kind} limit reached")
-                text.configure(text=f"resets {datetime.fromtimestamp(resets).strftime('%H:%M')} (in {span(resets - now)})")
-                meter.set(1.0)
-            else:
-                hit = self.iso_time(claude.get("at"))
-                big.configure(text="Not at a limit now")
-                text.configure(text=f"last hit the {kind} limit {ago(hit, now) if hit else ''}".strip())
-                meter.set(0.0)
-        else:
-            big.configure(text="No limit hit")
-            text.configure(text="No limit hit in this week's transcripts.")
-            meter.set(0.0)
-
-        big, text, meter = self.usage_cards["codex"]
-        codex = report["limits"].get("codex") or {}
-        primary = codex.get("primary") or {}
-        if primary:
-            used = float(primary.get("used_percent") or 0)
-            window = int(primary.get("window_minutes") or 0)
-            label = "weekly" if window >= 7 * 1440 else f"{window // 60}-hour" if window else "plan"
-            big.configure(text=f"{used:.0f}% of the {label} limit")
-            resets = primary.get("resets_at") or 0
-            seen = self.iso_time(codex.get("at"))
-            text.configure(text=f"resets {datetime.fromtimestamp(resets).strftime('%a %H:%M') if resets else '?'}"
-                                f"  ·  read {ago(seen, now) if seen else '?'}")
-            meter.set(used / 100)
-        else:
-            big.configure(text="—")
-            text.configure(text="No Codex limit reading this week.")
-            meter.set(0.0)
+        paths, short, now = self.usage_paths(), usage.short, time.time()
+        report = usage.summarize(self.usage_data, paths, self.USAGE_PERIODS.get(self.usage_period.get(), 1),
+                                 project_only=self.usage_scope.get() != "All projects")
+        name = self.folder_names(report["folders"])
+        for tool, (big, detail, _) in self.usage_cards.items():
+            sums = report["tools"][tool]
+            big.configure(text=short(usage.new_tokens(sums)))
+            detail.configure(text=f"{short(sums[usage.INPUT])} input  ·  {short(sums[usage.CACHE_WRITE])} cache writes  ·  "
+                                  f"{short(sums[usage.OUTPUT])} output\n{short(sums[usage.CACHE_READ])} cache reads  ·  "
+                                  f"{sums[usage.CALLS]:,} calls")
+        self.usage_cards["claude"][2].set(*self.claude_limit(report["limits"].get("claude"), now))
+        self.usage_cards["codex"][2].set(*self.codex_limit(report["limits"].get("codex"), now))
 
         counts = {}
-        for row in report["chats"]:
-            counts[row["worktree"]] = counts.get(row["worktree"], 0) + 1
+        for chat in report["chats"]:
+            counts[chat["folder"]] = counts.get(chat["folder"], 0) + 1
         tree = self.usage_worktrees
         tree.delete(*tree.get_children())
-        for path, sums in sorted(report["worktrees"].items(), key=lambda item: -sum(item[1])):
-            tree.insert("", "end", values=(name(path), short(sum(sums)), short(sums[0]), short(sums[1]),
-                                           short(sums[2]), short(sums[3]), counts.get(path, 0)))
+        rows = sorted(report["folders"].items(), key=lambda item: -sum(map(usage.new_tokens, item[1].values())))
+        tree.configure(height=max(1, min(5, len(rows))))
+        for path, tools in rows:
+            used = {tool: usage.new_tokens(sums) for tool, sums in tools.items()}
+            tree.insert("", "end", values=(name(path), *(short(used[tool]) if used[tool] else "—" for tool in self.USAGE_TOOLS),
+                                           short(sum(sums[usage.CACHE_READ] for sums in tools.values())),
+                                           f"{sum(sums[usage.CALLS] for sums in tools.values()):,}", counts.get(path, 0)))
         tree = self.usage_chats
         tree.delete(*tree.get_children())
-        for row in report["chats"][:300]:
-            title = row["title"] or row["session"][:8]
-            if row["tool"] == "codex":
-                title = ("codex exec " if row["title"] == "codex_exec" else "Codex ") + row["session"][-6:]
-            if row["subagent_tokens"]:
-                title += f"  (subagents {short(row['subagent_tokens'])})"
-            last = self.iso_time(row["last"])
-            tree.insert("", "end", values=(title, name(row["worktree"]), short(row["total"]),
-                                           short(row["sums"][1]), short(row["sums"][3]), row["images"] or "",
-                                           row["calls"], ago(last, now) if last else ""))
+        for chat in report["chats"][:300]:
+            sums, last = chat["sums"], self.iso_time(chat["last"])
+            title = (f"Codex CLI runs ({chat['runs']:,})" if chat["runs"]
+                     else chat["title"] or f"Untitled {chat['session'][-6:]}")
+            if chat["subagent_tokens"]:
+                title += f"  (subagents {short(chat['subagent_tokens'])})"
+            tree.insert("", "end", values=(title, {"claude": "Claude", "codex": "ChatGPT"}[chat["tool"]], chat["model"],
+                                           name(chat["folder"]), short(usage.new_tokens(sums)), short(sums[usage.CACHE_WRITE]),
+                                           short(sums[usage.CACHE_READ]), short(sums[usage.OUTPUT]), sums[usage.IMAGES] or "",
+                                           f"{sums[usage.CALLS]:,}", ago(last, now) if last else ""))
         scanned = report.get("scanned_at")
-        self.usage_summary.configure(text=f"{len(report['chats'])} chats since {report['since']}  ·  read "
-                                          f"{ago(scanned, now) if scanned else '—'}  ·  refreshes every minute")
+        self.usage_summary.configure(text=f"Since {report['since']}  ·  read {ago(scanned, now) if scanned else '—'}")
+
+    @staticmethod
+    def folder_names(folders):
+        """A function from folder to its name; folders that share a name get their parent's too."""
+        main, plain = str(REPOSITORY).lower(), {}
+        for path in folders:
+            plain[path] = f"{PROJECT_NAME} (main)" if path.lower() == main else Path(path).name or path
+        shared = [text for text in plain.values() if list(plain.values()).count(text) > 1]
+        return lambda path: "\\".join(Path(path).parts[-2:]) if plain.get(path) in shared else plain.get(path, path)
+
+    def claude_limit(self, limit, now):
+        """Claude Code only logs hitting a limit, never how much of it is used: (text, fraction, colour) for its row."""
+        kinds = {"five_hour": "5-hour", "seven_day": "weekly", "seven_day_overage_included": "weekly"}
+        if not limit:
+            return "Plan limit  not reached this week  ·  Claude Code doesn't record how much is used", None
+        kind = kinds.get(limit.get("rateLimitType"), (limit.get("rateLimitType") or "plan").replace("_", " "))
+        resets, hit = limit.get("resetsAt") or 0, self.iso_time(limit.get("at"))
+        if resets > now:
+            return f"Plan limit  {kind} limit reached  ·  resets {self.when(resets, now)}", 1.0
+        return (f"Plan limit  not reached now  ·  last hit the {kind} limit {ago(hit, now)}  ·  "
+                "Claude Code doesn't record how much is used"), None
+
+    def codex_limit(self, limit, now):
+        window = (limit or {}).get("primary") or {}
+        if not window:
+            return "Plan limit  no reading this week", None
+        minutes, resets = int(window.get("window_minutes") or 0), window.get("resets_at") or 0
+        kind = "Weekly" if minutes >= 7 * 1440 else f"{minutes // 60}-hour" if minutes else "Plan"
+        seen = self.iso_time(limit.get("at"))
+        if resets and resets < now:
+            return f"{kind} limit  has reset since the last reading  ·  read {ago(seen, now)}", 0.0
+        used = float(window.get("used_percent") or 0)
+        return (f"{kind} limit  {used:.0f}% used  ·  resets {self.when(resets, now) if resets else '?'}  ·  "
+                f"read {ago(seen, now)}"), used / 100
+
+    @staticmethod
+    def when(stamp, now):
+        return datetime.fromtimestamp(stamp).strftime("%H:%M" if stamp - now < 86400 else "%a %d %b %H:%M")
 
     # ---------------------------------------------------------------- machine
 
-    def build_machine(self, page):
+    def build_machine(self, parent):
+        self.machine_parent = parent
+        self.resource_detail = None
+        parent.winfo_toplevel().bind("<Escape>", lambda _: self.close_resource(), add="+")
+        view = ui.ScrollPage(parent, width=ui.px(968))
+        view.enabled = lambda: self.resource_detail is None
+        self.build_machine_content(view.page)
+        view.watch()
+
+    def build_machine_content(self, page):
         self.machine_banner = tk.Label(page, text="", anchor="w", justify="left", padx=ui.px(14), pady=ui.px(10),
                                        font=(self.fonts["ui"], 10, "bold"))
         self.machine_banner.bind("<Configure>", lambda event: self.machine_banner.configure(
             wraplength=max(ui.px(300), event.width - ui.px(30))))
         self.machine_errors = tk.Label(page, text="", anchor="w", justify="left", padx=ui.px(14), pady=ui.px(8),
-                                       font=(self.fonts["ui"], 10, "bold"), foreground=ui.STATES["error"][0],
-                                       background=ui.STATES["error"][1])
+                                       font=(self.fonts["ui"], 10, "bold"))
+        ui.themed(self.machine_errors, foreground=lambda: ui.STATES["error"][0], background=lambda: ui.STATES["error"][1])
         self.machine_errors.bind("<Configure>", lambda event: self.machine_errors.configure(
             wraplength=max(ui.px(300), event.width - ui.px(30))))
         # First what can be started (and what limits it), then the cards, then every Unity process.
@@ -1002,73 +1129,216 @@ class Dashboard:
         self.capacity_basis.pack(anchor="w", fill="x", pady=(ui.px(2), ui.px(12)))
         for label in (self.capacity, self.capacity_basis):
             label.bind("<Configure>", lambda event, label=label: label.configure(wraplength=event.width))
+        self.disk_note = ""
+        self.graph_history = deque(maxlen=65)
+        self.graphs = {}
+        self.graph_sources = {"cpu": "cpu", "memory": "memory"}
+        self.graph_error = ttk.Label(page, style="Warn.TLabel", wraplength=ui.px(900))
         top = self.machine_top = ttk.Frame(page)
         top.pack(fill="x")
-        top.columnconfigure((0, 1, 2, 3), weight=1, uniform="machine")
-        self.machine_cards, self.gpu_users = {}, {}
-        for column, (key, title) in enumerate((("cpu", "CPU"), ("memory", "Memory"))):
-            card = ui.Card(top, title)
-            card.grid(row=0, column=column, sticky="nsew", padx=(0 if column == 0 else 12, 0))
-            fields = []
-            # Memory also shows the page file and the free space on its drive: a full drive is what breaks writes.
-            for _ in range(4 if key == "memory" else 2):
-                label = ttk.Label(card, text="—", style="CardMuted.TLabel", justify="left")
-                label.pack(anchor="w", fill="x")
-                label.bind("<Configure>", lambda event, label=label: label.configure(
-                    wraplength=max(ui.px(120), event.width)))
-                meter = ui.Meter(card, height=10)
-                meter.pack(fill="x", pady=(ui.px(3), ui.px(12)))
-                fields.append((label, meter))
-            self.machine_cards[key] = (card, fields)
-        self.gpu_note = ttk.Label(page, text="", style="Muted.TLabel", wraplength=ui.px(900), justify="left")
-        self.gpu_note.pack(anchor="w", fill="x", pady=(ui.px(8), ui.px(12)))
-        self.gpu_note.bind("<Configure>", lambda event: self.gpu_note.configure(wraplength=event.width))
-        # The footer is packed before the table so the table, not the footer, gives way when the window is short.
+        self.machine_cards, self.gpu_users, self.gpu_sections = {}, {}, {}
+        self.build_resource_card("cpu", "CPU", 0, 1)
+        self.build_resource_card("memory", "Memory", 1, 2)
+        self.build_unity_table(page)
+        # Who uses each resource: one list per card above, in the same columns.
+        lists = self.machine_lists = ttk.Frame(page)
+        lists.pack(fill="x", pady=(ui.px(22), 0))
+        self.cpu_rows = self.process_rows(self.build_resource_list("Busiest processes", 0), ("Process", "CPU"), 5)
+        storage = self.build_resource_list("Storage", 1)
+        for _ in range(2):  # the page file and its drive: shown with memory, since they back it
+            self.machine_cards["memory"][1].append(self.meter_row(storage))
+        self.fit_machine_columns(2)
         footer = ttk.Frame(page)
-        footer.pack(side="bottom", fill="x", pady=(ui.px(8), 0))
+        footer.pack(fill="x", pady=(ui.px(20), 0))
+        self.gpu_note = ttk.Label(footer, text="", style="Muted.TLabel", wraplength=ui.px(900), justify="left")
+        self.gpu_note.pack(anchor="w", fill="x", pady=(0, ui.px(4)))
+        self.gpu_note.bind("<Configure>", lambda event: self.gpu_note.configure(wraplength=event.width))
         self.consumers = ttk.Label(footer, text="", style="Muted.TLabel", wraplength=ui.px(900), justify="left")
         self.consumers.pack(anchor="w", fill="x")
         # Many leftover command-line helpers (dotnet, powershell, python, claude…), with their count and reservation.
         self.helper_warning = ttk.Label(footer, text="", style="Warn.TLabel", wraplength=ui.px(900), justify="left")
         for label in (self.consumers, self.helper_warning):
             label.bind("<Configure>", lambda event, label=label: label.configure(wraplength=max(ui.px(300), event.width)))
-        card = ui.Card(page, padding=ui.px(1))
-        card.pack(fill="both", expand=True)
+
+    def build_unity_table(self, page):
+        card = ui.Card(page, "Unity processes")
+        card.pack(fill="x", pady=(ui.px(22), 0))
         # "Reserved" is private commit (what RAM plus the page file must back, and what grows the page file); "in RAM" is
         # the working set. A parked editor can reserve 12 GB while only 3 GB is in RAM, so the table sorts by reserved.
-        columns = (("#0", "Worktree / project", 230, "w"), ("kind", "Process", 100, "w"), ("pid", "PID", 70, "w"),
-                   ("cpu", "CPU with helpers", 115, "e"), ("commit", "Reserved with helpers", 150, "e"),
-                   ("ram", "In RAM with helpers", 135, "e"), ("helpers", "Helpers (reserved)", 140, "e"),
-                   ("gpu", "GPU memory", 100, "e"), ("note", "Note", 140, "w"))
-        frame, self.performance_table = ui.scrolled_tree(card, columns, stretch="#0")
-        frame.pack(fill="both", expand=True)
+        ttk.Label(card.header, text="Totals include helpers", style="CardMuted.TLabel").pack(side="right")
+        columns = (("#0", "Project", 170, "w"), ("kind", "Process", 86, "w"), ("pid", "PID", 74, "w"),
+                   ("cpu", "CPU", 72, "e"), ("commit", "Reserved", 103, "e"), ("ram", "In RAM", 94, "e"),
+                   ("helpers", "Helpers (reserved)", 145, "e"), ("gpu", "GPU memory", 110, "e"),
+                   ("note", "Note", 125, "w"))
+        frame, self.performance_table = ui.scrolled_tree(card, columns, height=2)
+        frame.pack(fill="x")
         self.performance_titles = {key: title for key, title, *_ in columns}
         for key in self.performance_titles:
             self.performance_table.heading(key, command=lambda column=key: self.sort_performance(column))
         self.show_performance_arrows()
 
+    def build_resource_card(self, key, title, position, count):
+        card = ui.Card(self.machine_top, title, padding=ui.px(14), border=True)
+        card.grid(row=position // 4, column=position % 4, sticky="nsew",
+                  padx=(ui.px(10) if position % 4 else 0, 0), pady=(ui.px(10) if position >= 4 else 0, 0))
+        card.header.bind("<Configure>", lambda event: card.title.configure(wraplength=max(ui.px(100), event.width)))
+        title = {"cpu": "Utilization", "memory": "RAM in use"}.get(key, "Busiest engine")
+        graph = ui.HistoryGraph(card, title, command=lambda: self.open_resource(key))
+        graph.pack(fill="x", pady=(0, ui.px(8)))
+        self.graphs[key] = graph
+        self.machine_cards[key] = (card, [self.meter_row(card) for _ in range(count)])
+        return card
+
+    @staticmethod
+    def meter_row(parent):
+        row = ui.MeterRow(parent)
+        row.pack(fill="x", pady=(ui.px(10), 0))
+        return row
+
+    def build_resource_list(self, title, position):
+        section = ui.Card(self.machine_lists, title)
+        section.grid(row=position // 4, column=position % 4, sticky="new",
+                     padx=(ui.px(24) if position % 4 else 0, 0), pady=(ui.px(18) if position >= 4 else 0, 0))
+        section.header.bind("<Configure>", lambda event: section.title.configure(wraplength=max(ui.px(100), event.width)))
+        return section
+
+    def fit_machine_columns(self, cards):
+        """Share the width between the cards there are, so one GPU doesn't leave a quarter of the page empty."""
+        for frame in (self.machine_top, self.machine_lists):
+            for column in range(4):
+                used = column < max(2, min(4, cards))
+                frame.columnconfigure(column, weight=int(used), uniform="machine" if used else "")
+
+    def process_rows(self, card, headings, count):
+        grid = ttk.Frame(card, style="Card.TFrame")
+        grid.pack(fill="x")
+        grid.columnconfigure(0, weight=1)
+        rows = []
+        for row in range(count + 1):
+            cells = []
+            for column, title in enumerate(headings):
+                label = ttk.Label(grid, text=title if not row else "", anchor="e" if column else "w",
+                                  style="CardMuted.TLabel" if not row else "Card.TLabel",
+                                  font=(self.fonts["ui"], 9 if row else 8))
+                label.grid(row=row, column=column, sticky="ew", padx=(ui.px(5) if column else 0, 0))
+                if row and not column:
+                    label.bind("<Configure>", lambda event: event.widget.configure(wraplength=max(ui.px(50), event.width)))
+                cells.append(label)
+            if row:
+                rows.append(cells)
+        return rows
+
     def build_gpu_card(self, index):
         key = f"gpu{index}"
-        position = index + 2
-        card = ui.Card(self.machine_top, "GPU")
-        card.grid(row=position // 4, column=position % 4, sticky="nsew",
-                  padx=(0 if position % 4 == 0 else 12, 0), pady=(12 if position >= 4 else 0, 0))
-        fields = []
-        for _ in range(2):
-            label = ttk.Label(card, text="—", style="CardMuted.TLabel", justify="left")
-            label.pack(anchor="w", fill="x")
-            label.bind("<Configure>", lambda event, label=label: label.configure(
-                wraplength=max(ui.px(120), event.width)))
-            meter = ui.Meter(card, height=10)
-            meter.pack(fill="x", pady=(ui.px(3), ui.px(12)))
-            fields.append((label, meter))
-        users = ttk.Label(card, text="", style="CardMuted.TLabel", justify="left")
-        users.pack(anchor="w", fill="x")
-        users.bind("<Configure>", lambda event: users.configure(wraplength=max(ui.px(120), event.width)))
-        self.gpu_users[key] = users
-        self.machine_cards[key] = (card, fields)
+        self.build_resource_card(key, "GPU", index + 2, 2)
+        section = self.build_resource_list("GPU memory", index + 2)
+        rows = self.process_rows(section, ("Process", "Ded. MiB", "Shared MiB"), GPU_USERS_ON_CARD)
+        detail = ttk.Label(section, style="CardMuted.TLabel", font=(self.fonts["ui"], 8), justify="left")
+        detail.pack(fill="x")
+        detail.bind("<Configure>", lambda event: detail.configure(wraplength=max(ui.px(100), event.width)))
+        self.gpu_users[key] = rows, detail
+        self.gpu_sections[key] = section
+
+    def render_gpu_processes(self, key, users):
+        rows, detail = self.gpu_users[key]
+        notes = []
+        for index, (name, dedicated, shared) in enumerate(rows):
+            if index >= len(users):
+                for cell in (name, dedicated, shared):
+                    cell.grid_remove()
+                continue
+            user = users[index]
+            process = user["name"].removesuffix(".exe")
+            name.configure(text=process)
+            name.grid()
+            for cell, field in ((dedicated, "dedicated"), (shared, "shared")):
+                value = user[field]
+                cell.configure(text=f"{value / (1024 ** 2):,.1f}" if value is not None else "—")
+                cell.grid()
+            if user["label"]:
+                notes.append(f"{process} · {user['label']}")
+        if len(users) > len(rows):
+            notes.append(f"+{len(users) - len(rows)} more processes")
+        detail.configure(text="\n".join(notes) if users else "No process memory counters available")
+
+    def poll_graphs(self):
+        if self.page in {"overview", "machine"} and self.graph_future is None:
+            self.graph_future = self.graph_executor.submit(self.activity_sampler.read)
+            self.root.after(50, self.finish_graphs)
+        self.root.after(1000, self.poll_graphs)
+
+    def finish_graphs(self):
+        if not self.graph_future.done():
+            self.root.after(50, self.finish_graphs)
+            return
+        try:
+            stamp, values, error = self.graph_future.result()
+        except Exception as problem:
+            stamp, values, error = time.monotonic(), {}, f"Activity unavailable: {problem}"
+        self.graph_future = None
+        cpu = values.get("cpu")
+        if cpu is None:
+            self.chip_cpu.set("CPU —", "idle")
+        else:
+            self.chip_cpu.set(f"CPU {cpu:.0f}%", "ok" if cpu < 75 else "warn" if cpu < 90 else "error")
+        if "memory" in values:
+            self.chip_memory.configure(text=f"RAM {values['memory']:.0f}%{self.disk_note}")
+        self.graph_history.append((stamp, values))
+        while self.graph_history[0][0] < stamp - 60:
+            self.graph_history.popleft()
+        if error:
+            self.graph_error.configure(text=error)
+            self.graph_error.pack(fill="x", before=self.machine_top)
+        else:
+            self.graph_error.pack_forget()
+        if self.page == "machine":
+            self.draw_graphs()
+
+    def open_resource(self, key):
+        from resource_detail import ResourceDetail
+
+        if key not in self.graph_sources:
+            return
+        self.close_resource()
+        self.resource_detail = ResourceDetail(self.machine_parent, self.graph_sources[key],
+                                              self.close_resource, self.switch_resource)
+        self.resource_detail.place(relwidth=1, relheight=1)
+        self.resource_detail.lift()
+        self.resource_detail.back.focus_set()
+        if self.last_sample:
+            self.resource_detail.show_sample(self.last_sample)
+        self.draw_graphs()
+
+    def switch_resource(self, source):
+        for key, current in self.graph_sources.items():
+            if current == source:
+                self.open_resource(key)
+                break
+
+    def close_resource(self):
+        if self.resource_detail is None:
+            return
+        source = self.resource_detail.source
+        self.resource_detail.destroy()
+        self.resource_detail = None
+        self.draw_graphs()
+        for key, current in self.graph_sources.items():
+            if current == source:
+                self.graphs[key].plot.focus_set()
+                break
+
+    def draw_graphs(self):
+        if self.resource_detail is not None:
+            self.resource_detail.show_history(self.graph_history, self.graph_error.cget("text")
+                                              if self.graph_error.winfo_manager() else "")
+            return
+        for key, source in self.graph_sources.items():
+            self.graphs[key].update_history(self.graph_history, source)
 
     def poll_performance(self):
+        if self.performance_timer is not None:
+            self.root.after_cancel(self.performance_timer)
+            self.performance_timer = None
         if self.performance_future is not None or self.page not in {"overview", "machine"}:
             return
         from performance import sample
@@ -1088,7 +1358,7 @@ class Dashboard:
             self.show_sample_errors({"Machine sample": f"{error}. " + (
                 f"Figures are from {since}; retrying every 5 s." if since else "Retrying every 5 s.")})
         self.performance_future = None
-        self.root.after(5000, self.poll_performance)
+        self.performance_timer = self.root.after(5000, self.poll_performance)
 
     def show_sample_errors(self, errors):
         """A visible line on Overview's memory card and the Machine page for each part of the sample that failed."""
@@ -1096,7 +1366,7 @@ class Dashboard:
         self.sample_error.configure(text=text)
         self.machine_errors.configure(text=text)
         if text:
-            self.sample_error.pack(anchor="w", fill="x", pady=(0, ui.px(8)), before=self.overview_meters["ram"][0])
+            self.sample_error.pack(anchor="w", fill="x", pady=(0, ui.px(8)), before=self.overview_meters["ram"])
             self.machine_errors.pack(fill="x", pady=(0, ui.px(12)), before=self.capacity)
         else:
             self.sample_error.pack_forget()
@@ -1114,10 +1384,6 @@ class Dashboard:
         words = describe(sample)
         levels = {"ok": ui.GOOD, "warn": ui.WARN, "error": ui.BAD}  # explicit: a 98 % full 2 TB drive is fine
         commit_text, commit_fraction = words["commit"], words["commit_fraction"]
-        cpu = sample.get("cpu")
-        cpu_text = (f"CPU  {cpu:.0f}% of {sample['logical_cpus']} logical processors" if cpu is not None
-                    else "CPU  measuring…")
-
         # Overview: what can be started, RAM, reserved memory and the discrete GPU (the one with the most VRAM among
         # GPUs Windows reports as not integrated; a GPU of unknown type is never shown as the discrete one).
         room_level = words.get("room_level", "ok")
@@ -1126,8 +1392,9 @@ class Dashboard:
         if room_level == "ok":
             self.room_line.pack_forget()
         elif not self.room_line.winfo_ismapped():
-            self.room_line.pack(anchor="w", pady=(0, ui.px(8)), before=self.overview_meters["ram"][0])
-        self.show_summary("room", words["room_short"], room_level)
+            self.room_line.pack(anchor="w", pady=(0, ui.px(8)), before=self.overview_meters["ram"])
+        short, _, more = words["room_short"].partition(", ")
+        self.show_summary("room", short, room_level, (f"{more[0].upper()}{more[1:]}  ·  " if more else "") + f"{free:.1f} GiB of RAM free")
         overview = {"ram": (ram_text, used / max(1, total), ram_colour), "commit": (commit_text, commit_fraction, None)}
         gpus = sample["gpus"]
         discrete = max((adapter for adapter in gpus if adapter.get("integrated") is False),
@@ -1136,12 +1403,10 @@ class Dashboard:
             value, capacity_bytes = discrete["usage"]["Dedicated Usage"], discrete["dedicated_max"]
             overview["gpu"] = (f"{short_gpu_name(discrete['name'])} video memory  "
                                f"{value / GIB:.1f} of {capacity_bytes / GIB:.1f} GiB", value / max(1, capacity_bytes), None)
-        for key, (row, label, meter) in self.overview_meters.items():
+        for key, row in self.overview_meters.items():
             if key in overview:
-                text, fraction, colour = overview[key]
-                label.configure(text=text)
-                meter.set(fraction, colour)
-                row.pack(fill="x")
+                row.set(*overview[key])
+                row.pack(fill="x", pady=(0, ui.px(10)))
             else:
                 row.pack_forget()
         banners = words["banners"]
@@ -1152,66 +1417,69 @@ class Dashboard:
         if serious:
             self.machine_warning.configure(text=serious)
             # Before the RAM row (always packed): room_line is unpacked when there is room, so it can't anchor this.
-            self.machine_warning.pack(anchor="w", fill="x", pady=(0, ui.px(8)), before=self.overview_meters["ram"][0])
+            self.machine_warning.pack(anchor="w", fill="x", pady=(0, ui.px(8)), before=self.overview_meters["ram"])
         else:
             self.machine_warning.pack_forget()
         ram_level = "error" if low else "warn" if free < 4.0 else "ok"
         chip_level = max(ram_level, worst, key=["ok", "warn", "error"].index)
-        disk_note = f"  ·  {words['disk'].split('  ')[0]} low" if words["disk_level"] == "error" else ""
-        self.chip_memory.set(f"RAM {used / total:.0%}{disk_note}", chip_level)
-        self.chip_cpu.set("CPU …" if cpu is None else f"CPU {cpu:.0f}%",
-                          "ok" if cpu is None or cpu < 75 else "warn" if cpu < 90 else "error")
+        self.disk_note = f"  ·  {words['disk'].split('  ')[0]} low" if words["disk_level"] == "error" else ""
+        ram_percent = self.graph_history[-1][1].get("memory") if self.graph_history else None
+        if ram_percent is None:
+            ram_percent = 100 * used / total
+        self.chip_memory.set(f"RAM {ram_percent:.0f}%{self.disk_note}", chip_level)
         self.rail.badge("machine", "!" if worst == "error" or low else "", "error")
 
         # Machine page
         _, cpu_fields = self.machine_cards["cpu"]
         unity_cpu = [item["cpu"] for item in sample["targets"] if item.get("cpu") is not None]
-        cpu_fields[0][0].configure(text=cpu_text.replace("CPU  ", "All processes  ", 1))
-        cpu_fields[0][1].set((cpu or 0) / 100)
-        cpu_fields[1][0].configure(text=f"Unity editors and players  {sum(unity_cpu):.0f}%" if unity_cpu
-                                   else "Unity editors and players  —")
-        cpu_fields[1][1].set(sum(unity_cpu) / 100 if unity_cpu else 0)
+        self.machine_cards["cpu"][0].title.configure(text=f"CPU  ·  {sample['logical_cpus']} threads")
+        cpu_fields[0].set(f"Unity editors and players  {sum(unity_cpu):.0f}%" if unity_cpu
+                          else "Unity editors and players  —", sum(unity_cpu) / 100 if unity_cpu else 0)
+        busiest = sample.get("top_cpu", [])
+        for index, (name, share) in enumerate(self.cpu_rows):
+            if index < len(busiest):
+                process, percent = busiest[index]
+                name.configure(text=process.removesuffix(".exe"))
+                share.configure(text=f"{percent:.0f}%")
+            else:
+                name.configure(text="")
+                share.configure(text="—" if not busiest and index == 0 else "")
         _, memory_fields = self.machine_cards["memory"]
-        memory_fields[0][0].configure(text=ram_text)
-        memory_fields[0][1].set(used / max(1, total), ram_colour)
-        memory_fields[1][0].configure(text=commit_text)
-        memory_fields[1][1].set(commit_fraction)
-        memory_fields[2][0].configure(text=words["page_file"])
-        memory_fields[2][1].set(words["page_file_fraction"], levels[words["page_file_level"]])
-        memory_fields[3][0].configure(text=words["disk"])
-        memory_fields[3][1].set(words["disk_fraction"], levels[words["disk_level"]])
+        memory_fields[0].set(ram_text, used / max(1, total), ram_colour)
+        memory_fields[1].set(commit_text, commit_fraction)
+        memory_fields[2].set(words["page_file"], words["page_file_fraction"], levels[words["page_file_level"]])
+        memory_fields[3].set(words["disk"], words["disk_fraction"], levels[words["disk_level"]])
+        self.fit_machine_columns(2 + len(sample["gpus"]))
         for index in range(max(len(sample["gpus"]), len(self.gpu_users))):
             if f"gpu{index}" not in self.machine_cards:
                 self.build_gpu_card(index)
             card, fields = self.machine_cards[f"gpu{index}"]
             if index >= len(sample["gpus"]):
                 card.outer.grid_remove()
+                self.gpu_sections[f"gpu{index}"].outer.grid_remove()
+                self.graph_sources.pop(f"gpu{index}", None)
                 continue
             adapter = sample["gpus"][index]
+            self.graph_sources[f"gpu{index}"] = adapter["luid"]
             gpu_words = words["gpus"][index]
             kind = {True: "  (integrated)", False: "", None: "  (type unknown)"}[gpu_words.get("integrated")]
             card.title.configure(text=short_gpu_name(adapter["name"]) + kind)
+            section = self.gpu_sections[f"gpu{index}"]
+            section.title.configure(text=f"{short_gpu_name(adapter['name'])} memory")
+            section.outer.grid()
             usage = adapter["usage"] or {}
-            for (label, meter), field, title, capacity_bytes in zip(
+            for row, field, title, capacity_bytes in zip(
                     fields, ("Dedicated Usage", "Shared Usage"), ("Dedicated", "Shared"),
                     (adapter["dedicated_max"], adapter["shared_max"])):
                 value = usage.get(field)
-                label.configure(text=f"{title}  {value / GIB:.2f} of {capacity_bytes / GIB:.2f} GiB" if value is not None
-                                else f"{title}  —")
                 # An integrated GPU's "dedicated" is a small carve-out that is always nearly full: not a warning.
-                meter.set((value or 0) / max(1, capacity_bytes), ui.FAINT if gpu_words.get("integrated") else None)
+                row.set(f"{title}  {value / GIB:.2f} of {capacity_bytes / GIB:.2f} GiB" if value is not None
+                        else f"{title}  —", (value or 0) / max(1, capacity_bytes),
+                        ui.GOOD if gpu_words.get("integrated") else None)
             card.outer.grid()
-            users = self.gpu_users[f"gpu{index}"]
-            # One line per process and only the biggest few, so the Unity process table below keeps its room.
-            listed = [line.replace("\n  ", "  ") for line in gpu_words["users"] if not line.startswith("+")]
-            more = len(adapter.get("users") or []) - min(len(listed), GPU_USERS_ON_CARD)
-            lines = listed[:GPU_USERS_ON_CARD] + ([f"+{more} more processes"] if more > 0 else [])
-            users.configure(text="\n".join(lines) or "No process memory counters available")
-        # The caveat is the same for every GPU, so it is said once under the cards.
-        # performance.describe_gpu's caveat in one line: nothing here proves where a model's memory lives.
-        self.gpu_note.configure(text="GPU process figures can overlap, so don't add them up. Shared is system RAM the "
-                                     "GPU may use; it doesn't show whether a model spilled out of video memory "
-                                     "(unverified)." if words["gpus"] else "")
+            self.render_gpu_processes(f"gpu{index}", adapter.get("users") or [])
+        self.gpu_note.configure(text="GPU process totals can overlap. Shared memory uses system RAM. "
+                                     "Model spill into RAM is unverified." if sample["gpus"] else "")
         if banners:
             fg, bg = ui.STATES[worst]
             self.machine_banner.configure(text="\n".join(message for _, message in banners),
@@ -1220,7 +1488,7 @@ class Dashboard:
         else:
             self.machine_banner.pack_forget()
         headline, _, basis = words["capacity"].partition("\n")
-        self.capacity.configure(text=headline, foreground=ui.STATES[room_level][0])
+        self.capacity.configure(text=headline, foreground=ui.TEXT if room_level == "ok" else ui.STATES[room_level][0])
         self.capacity_basis.configure(text=basis)
         self.consumers.configure(text=words["consumers"])
         if words["helpers"]:
@@ -1230,6 +1498,12 @@ class Dashboard:
         else:
             self.helper_warning.pack_forget()
         self.last_sample, self.last_sample_at = sample, time.time()
+        if self.resource_detail is not None:
+            if self.resource_detail.source not in self.graph_sources.values():
+                self.close_resource()
+            else:
+                self.resource_detail.show_sample(sample)
+        self.draw_graphs()
         self.fill_performance_table()
 
     def fill_performance_table(self):
@@ -1240,6 +1514,7 @@ class Dashboard:
                 "commit": lambda item: item.get("commit", 0),
                 "helpers": lambda item: item.get("helper_commit", 0), "gpu": lambda item: item["gpu"] or 0,
                 "note": lambda item: item.get("note", "")}
+        self.performance_table.configure(height=max(2, min(8, len(self.last_sample["targets"]))))
         ordered = sorted(self.last_sample["targets"], key=keys[self.performance_sort], reverse=self.performance_reverse)
         table = self.performance_table
         table.delete(*table.get_children())
@@ -1248,7 +1523,7 @@ class Dashboard:
             helpers = (f"{item['helpers']}  ·  {item.get('helper_commit', 0) / GIB:.2f} GiB" if item.get("helpers")
                        else "—")
             cpu = f"{item['cpu']:.1f}%" if item.get("cpu") is not None else "—"
-            table.insert("", "end", text=item["name"], values=(
+            table.insert("", "end", text=Path(item["name"]).name, values=(
                 item["kind"], item["pid"], cpu, f"{item.get('commit', 0) / GIB:.2f} GiB", f"{item['ram'] / GIB:.2f} GiB",
                 helpers, gpu, item.get("note", "")),
                 tags=("warn",) if item.get("note") else ())
@@ -1339,6 +1614,8 @@ class Dashboard:
             self.freshness.set(f"Updated {age} s ago\nRefresh took {self.read_seconds:.1f} s{slow}")
         if self.editor and self.editor.get("holder"):
             self.show_editor()
+        if self.theme.get() == "Match Windows":
+            self.set_theme()  # does nothing until Windows' own setting changes
         self.root.after(1000, self.tick)
 
     # ---------------------------------------------------------------- actions
@@ -1498,6 +1775,8 @@ class Dashboard:
             self.message.set("Windows kept another window focused. Check the target on the taskbar.")
 
     def close(self):
+        self.graph_executor.submit(self.activity_sampler.gpu.close)
+        self.graph_executor.shutdown(wait=False)
         for pool in (self.executor, self.controls, self.performance_executor, self.editor_executor,
                      self.usage_executor):
             pool.shutdown(wait=False, cancel_futures=True)
