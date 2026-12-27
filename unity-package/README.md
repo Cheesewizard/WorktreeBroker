@@ -13,8 +13,9 @@ re-resolves when the editor regains focus or when something calls `UnityEditor.P
 the broker: `execute_code`). Until then, code that uses `WorktreeBroker` fails to compile. The package's
 `CompileReport` starts with the first compile after it loads.
 
-Optional: `com.unity.pipeline` (0.10.0-exp.1 or later) for C# view reload. Without it the package still compiles, and
-`LiveReload` does nothing.
+Also install `com.unity.pipeline` (0.10.0-exp.1 or later; 1.0.0 tested). The broker's live reload, of styles and C#, and its
+captures reach the editor through it. Without it the package still compiles, and compile reports, the build queue and the
+idle guard work.
 
 ## What it does
 

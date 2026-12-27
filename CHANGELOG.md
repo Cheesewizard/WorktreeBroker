@@ -2,11 +2,12 @@
 
 Worktree Broker for Unity.
 
-## Unreleased
+## 1.0.0 (2026-12-27)
 
 **Upgrading from 0.2.0:** restart the brokers of open chats, and run `python install.py claude` or `codex` again to update
-the skill. Large commits need git 2.26 or later. The Unity package hasn't changed. On the first cleanup, player screenshots
-beyond the newest 500 are deleted.
+the skill. Large commits need git 2.26 or later. The Unity package's code hasn't changed. On the first cleanup, player
+screenshots beyond the newest 500 are deleted. A `KEEP` file no longer keeps a build for good: move releases out of
+`Builds/Players` and `Builds/Previews` first. Code swap is off until `project.json` has a `code_swap` section.
 
 ### New
 

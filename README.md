@@ -12,12 +12,12 @@ build, and lets several chats share one open editor instead of each opening thei
   <img alt="The dashboard's Overview page: three status cells, the AI chats with their states, recent calls, the shared editor and the machine's memory" src="docs/images/dashboard-light.png">
 </picture>
 
-> Windows only. Tested on Windows 11 with Unity 6000.4. The latest release is 0.2.0; this page describes `main`, which is
-> ahead of it ([changelog](CHANGELOG.md)).
+> Version 1.0.0 ([changelog](CHANGELOG.md)). Windows only; tested on Windows 11 with Unity 6000.4.
 
 ## See a change in seconds, not minutes
 
-The chat picks the quickest way to get its change on screen, looks at a screenshot, and goes again.
+The chat picks the quickest way to get its change on screen, looks at a screenshot, and goes again. With a screenshot, a live
+edit takes up to 2 seconds.
 
 | What changed | How it gets into the game | How long it takes |
 | --- | --- | --- |
@@ -30,7 +30,7 @@ The chat picks the quickest way to get its change on screen, looks at a screensh
   restart, no lost progress. The game has to be in Play mode in the
   editor. One call undoes it all.
   [Live reload](docs/live-reload.md)
-- **No build for a code change.** A full build of the game this was made for takes about 3½ minutes and needs the editor. Running
+- **No build for a code change.** In a real project with a 4.9 GB build, a full build takes about 3½ minutes and needs the editor. Running
   changed C# in the last build needs neither. [Code swap](docs/code-swap.md)
 - **Chats that check their own work.** A chat plays the real game: it clicks, types, runs C# inside it and takes screenshots,
   several copies at once, without taking the editor. [Players](docs/players.md)
@@ -39,14 +39,15 @@ The chat picks the quickest way to get its change on screen, looks at a screensh
 
 Open several chats in the same project folder. You don't need git worktrees or a second editor.
 
-- **Your memory stays yours.** An open Unity 6 editor often takes 2 to 3 GB, plus most of a gigabyte for each import worker. With the
+- **One editor's worth of memory.** An open Unity 6 editor often takes 2 to 3 GB, plus most of a gigabyte for each import worker. With the
   broker, another chat adds about 300 MB instead of another editor. It also won't start a player when memory is nearly full, and it
   stops the ones a chat leaves behind.
 - **They take turns by themselves.** Editor calls run one after another, so two chats never fight over Play mode. A chat with
   several steps to do reserves the editor, and it is freed when the chat finishes, even if it crashes.
   [The shared editor](docs/shared-editor.md)
 - **Builds line up.** Every chat adds to one queue, and the editor works through it while it is idle. [Player builds](docs/builds.md)
-- **Nobody loses work.** A chat commits only the files it names, and is stopped before it takes another Claude Code chat's edits.
+- **Commits stay separate.** A chat commits only the files it names, and is stopped before it takes another Claude Code chat's
+  edits. (Codex's edits aren't tracked, so it can't warn about those.)
   [Safe commits](docs/checks-and-git.md)
 - **You can see all of it.** The dashboard shows which chat needs you, who has the editor and whether there is room for more.
   [The dashboard](docs/dashboard.md)
@@ -63,8 +64,9 @@ You need:
 
 - Windows 10 or 11, git 2.26+, Python 3.12+ and [uv](https://docs.astral.sh/uv/)
 - Unity 6, with `Assets` at the root of the git repository
-- the `com.coplaydev.unity-mcp` package in the project, and Claude Code or Codex
-- the `com.unity.pipeline` package, to hot reload scripts and test in players (styles reload without it)
+- Claude Code or Codex
+- two packages in the Unity project: [`com.coplaydev.unity-mcp`](https://github.com/CoplayDev/unity-mcp), and
+  `com.unity.pipeline` (1.0.0), which live reload, screenshots and testing in players all go through
 
 **1. Add the broker to your game's repository.** From its root:
 
@@ -88,18 +90,20 @@ python -m pip install -r tools/WorktreeBroker/requirements.txt
 python tools/WorktreeBroker/install.py all
 ```
 
-**4. Try it.** Open the project in Unity, start a new chat in it and ask: *"Call `worktree_capabilities` and tell me what you
+**4. Try it.** Open the project in Unity, start a new chat in it (Claude Code asks once whether to trust the new server) and ask: *"Call `worktree_capabilities` and tell me what you
 can do here."*
 
-**5. Open the dashboard** with `Open Dashboard.cmd`. So that it can show which chats are waiting for you, add the Claude Code
+**5. Open the dashboard** with `tools/WorktreeBroker/Open Dashboard.cmd`. So that it can show which chats are waiting for you, add the Claude Code
 hooks (it keeps a backup of your settings):
 
 ```powershell
 python tools/WorktreeBroker/install.py claude-hooks --write
 ```
 
-To let chats test in players, set `preview` and `code_swap` in `project.json`; the
-[configuration page](docs/configuration.md#project-configuration) explains both. For a clone outside the game, or to see what
+**6. To let chats test in players**, turn on Project Settings > Pipeline > Runtime > *Enable in Development & Profiled Builds*, and
+set `preview` and `code_swap` in `tools/WorktreeBroker/project.json` ([every setting](docs/configuration.md#project-configuration)).
+
+For a clone outside the game, or to see what
 each command writes, read [Installing, step by step](docs/configuration.md#installing-step-by-step).
 
 ## Using it
@@ -121,8 +125,8 @@ Talk to your chat as usual. It picks the tools.
 500 screenshots are kept. Copy anything you want for longer out of the `Builds` folder;
 [what is kept](docs/shared-editor.md#activity-log-and-the-editor-guard) has the full list.
 
-**Updating.** Open chats keep running the old version and say so. Reconnect the broker in each (Claude Code: `/mcp`), and run
-`install.py claude` or `install.py codex` again to update the skill.
+**Updating.** Run `git submodule update --remote tools/WorktreeBroker`, then `install.py all` again. Chats that are already open keep
+the old version and say so: reconnect the broker in each (Claude Code: `/mcp`).
 
 ## The dashboard
 
@@ -151,10 +155,10 @@ It has a light and a dark theme, and also lists every worktree and every call to
   needs](docs/live-reload.md#ui-live-reload-ui_live_reload-ui_revert-ui_capture)).
 - **Code swap is for C# in Mono development builds.** Changed assets, packages, assemblies and serialized fields need
   a real build.
-- **Times are from one real project** (ten assemblies, a 4.9 GB build). Yours will differ.
+- **Times were measured in one real project** (ten assemblies, a 4.9 GB build) and depend on the project and the computer.
 - **If a chat only makes a few editor calls** and never builds, runs or commits, Unity's own MCP server is simpler.
-- **Development builds run code sent to them on this PC.** Don't give one to other people
-  ([why](docs/players.md#security)).
+- **Never ship a test build.** Development builds with Unity Pipeline turned on accept commands and C# code from other programs
+  on the same computer, which is how a chat drives them. Release builds don't ([security](docs/players.md#security)).
 
 The [full list of limits](docs/how-it-works.md#known-limitations) also says what the automated tests don't cover.
 
