@@ -6,7 +6,11 @@ Worktree Broker for Unity.
 
 - Projects now keep one unmarked build per session by default and delete remaining unmarked builds on session close.
   Configure `builds.keep` and `builds.delete_on_session_end` in `project.json`. A `KEEP` file always protects a build.
-
+- **New player windows are placed in a 2×2 grid** shared by all chats, on the secondary monitor first and then on the others.
+  Choose the monitor, or Off, on the dashboard's Machine page
+  ([how it works](docs/players.md#automatic-window-placement)). It can change the size of captures, so choose Off for tests
+  that need exact pixel dimensions. With one monitor, nothing is placed until you choose Primary.
+- The dashboard shows which player windows belong to each chat, and **Jump to window** on the Overview page opens them.
 - **The Unity project can be in a subfolder of its repository** (`client/MyGame`, say). `project_path` in `project.json` names
   the folder, and `python install.py config` finds it for a new install
   ([how it works](docs/configuration.md#a-project-in-a-subfolder)). Nothing changes for a project at the top.
