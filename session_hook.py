@@ -72,13 +72,17 @@ def main():
                 record_edit(payload.get("session_id"), args.source, root, Path(file_path).resolve(), chat_identity(),
                             deadline=hook_deadline())
             return
-        record_session(payload, root, args.source)
+        recorded = record_session(payload, root, args.source)
         if payload.get("hook_event_name") in {"Stop", "Interrupt", "SessionEnd"}:
             # The chat is done for now: free its editor lease and let its players' watchdogs stop them (turn_end.py).
             import presence
             import turn_end
 
             turn_end.finish(presence.ancestors())
+            if recorded and event == "SessionEnd":
+                import builds
+
+                builds.session_ended(args.source, payload["session_id"])
     except Exception:  # noqa: BLE001 - never break the session that ran the hook
         pass
 

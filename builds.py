@@ -10,8 +10,8 @@ Where builds go (docs/builds.md, "Where builds go"): under the builds folder (pr
     Previews/<build id>~<session>/            preview_start's cached development players
     Players/<build id>~<session>[-label]/     build_player requests that pass only a file name
 
-Each session gets builds.keep slots across both buckets. KEEP gives an idle build priority within that budget.
-Queue entries reserve slots before Unity creates the output. Running and building players are never removed.
+Each session gets builds.keep unmarked slots across both buckets. KEEP exempts a build from all rotation.
+Pending replacements leave the latest completed build available. Running and building players are never removed.
 Absolute outputs outside the build root and manually named folders are outside retention.
 
 A build is refused while its drive has less than `builds.min_free_gb` (default 10, 0 = no check) free, after deleting the
@@ -24,6 +24,8 @@ import logging
 import os
 import re
 import shutil
+import subprocess
+import sys
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -35,13 +37,13 @@ from lease import locked_file
 PROCESS_STARTED = time.time_ns()
 WAIT_SECONDS = 50
 STATES = ("request", "building", "result")
-DEFAULT_KEEP = 5
+DEFAULT_KEEP = 1
 DEFAULT_MIN_FREE_GB = 10
 GB = 1024 ** 3  # as Windows shows it
 PIN = "KEEP"
 TRASH_PREFIX = ".deleting-"
 # A folder the broker made in a bucket: <build id> or <build id>-<label slug>. Only these are ever pruned.
-BUILD_FOLDER = re.compile(r"(\d{8}-\d{6})-[0-9a-f]{6}(?:~(?P<session>[0-9a-f]{16}))?(?:-[A-Za-z0-9-]+)?")
+BUILD_FOLDER = re.compile(r"(?P<build_id>\d{8}-\d{6}-[0-9a-f]{6})(?:~(?P<session>[0-9a-f]{16}))?(?:-[A-Za-z0-9-]+)?")
 
 
 class LowDiskSpace(RuntimeError):
@@ -110,8 +112,12 @@ def _session_key():
     return f"process:{os.getpid()}:{PROCESS_STARTED}"
 
 
+def _session_tag(key):
+    return sha256(key.encode()).hexdigest()[:16]
+
+
 def _build_name(build_id):
-    session = sha256(_session_key().encode()).hexdigest()[:16]
+    session = _session_tag(_session_key())
     return f"{build_id}~{session}"
 
 
@@ -244,8 +250,10 @@ def wait(build_id, seconds=WAIT_SECONDS):
         if current["state"] == "done" or time.monotonic() >= deadline:
             if current["state"] != "done":
                 current["next"] = "Call build_status with this build_id to keep waiting."
-            elif current.get("ok"):
-                current["contents"] = contents(current)
+            else:
+                if current.get("ok"):
+                    current["contents"] = contents(current)
+                _prune_quietly()
             return current
         time.sleep(1)
 
@@ -336,7 +344,7 @@ def _retention_groups(busy):
         if parent.resolve() != parent.absolute():
             raise RuntimeError(f"Refusing to prune redirected build folder {parent}")
         paths = {_key(child): child for child in parent.iterdir() if child.is_dir()} if parent.is_dir() else {}
-        # A queued request can occupy a slot before its folder exists.
+        # Session close must also track requests whose output folders do not exist yet.
         for key in busy:
             if _key(Path(key).parent) == _key(parent):
                 paths.setdefault(key, Path(key))
@@ -357,45 +365,20 @@ def _build_order(entry):
     return path.name[:15], created, path.name
 
 
-def _victims(entries, busy):
-    # The incoming build must survive even when every previous build has KEEP.
-    ordered = sorted(entries, key=_build_order)
-    idle = [entry for entry in ordered[:-1] if _key(entry[1]) not in busy]
-    return sorted(idle, key=lambda entry: (entry[1] / PIN).is_file())
+def session_ended(source, session_id):
+    variable = {"codex": "CODEX_THREAD_ID", "claude": "CLAUDE_CODE_SESSION_ID"}[source]
+    if session_id:
+        prune(ended=_session_tag(f"{variable}:{session_id}"))
 
 
-def prune(keep=None):
-    """Reserve the newest slot, then rotate idle builds within each session, unpinned first."""
-    keep = keep_count() if keep is None else keep
-    if keep < 1:
-        raise ValueError("Build retention must allow at least one build")
-    report = {"previews": [], "players": []}
-    if not root().is_dir():
-        return report
-    trash = []
-    with locked_file(root() / ".retention.lock"):
-        busy = _busy_folders()
-        groups = _retention_groups(busy)
-        for parent in (previews_folder(), players_folder()):
-            for path in parent.glob(TRASH_PREFIX + "*"):
-                if BUILD_FOLDER.fullmatch(path.name[len(TRASH_PREFIX):]) and path.is_dir() and not path.is_symlink() and not path.is_junction():
-                    trash.append(path)
-        for entries in groups.values():
-            excess = len(entries) - keep
-            if excess <= 0:
-                continue
-            for bucket, build in _victims(entries, busy):
-                destination = build.with_name(TRASH_PREFIX + build.name)
-                try:
-                    os.rename(build, destination)
-                except OSError as error:
-                    logging.warning("Build still in use or unavailable %s: %s", build, error)
-                    continue
-                report[bucket].append(build.name)
-                trash.append(destination)
-                excess -= 1
-                if not excess:
-                    break
+def server_ended():
+    # Only clients without a host session ID use the server lifetime as their session.
+    key = _session_key()
+    if key.startswith("broker:"):
+        prune(ended=_session_tag(key))
+
+
+def _remove_trash(trash):
     for path in trash:
         try:
             shutil.rmtree(path)
@@ -403,6 +386,85 @@ def prune(keep=None):
             continue
         except OSError as error:
             logging.warning("Will retry build cleanup for %s: %s", path, error)
+
+
+def _trash_folders(parent):
+    for path in parent.glob(TRASH_PREFIX + "*"):
+        if (BUILD_FOLDER.fullmatch(path.name[len(TRASH_PREFIX):]) and path.is_dir()
+                and not path.is_symlink() and not path.is_junction()):
+            yield path
+
+
+def prune(keep=None, *, ended=None):
+    """Rotate unmarked builds, or expire only the session named by a lifecycle event."""
+    keep = keep_count() if keep is None else keep
+    if keep < 1:
+        raise ValueError("Build retention must allow at least one build")
+    report = {"previews": [], "players": []}
+    expire = _settings().get("delete_on_session_end", True)
+    if not isinstance(expire, bool):
+        raise ValueError("builds.delete_on_session_end must be true or false")
+    if not root().is_dir() or (ended is not None and not expire):
+        return report
+    trash = []
+    with locked_file(root() / ".retention.lock"):
+        busy = _busy_folders()
+        groups = _retention_groups(busy)
+        # Remember exact outputs, so a reopened chat's new builds cannot inherit an earlier close.
+        pending = root() / ".expired-builds.json"
+        expired = set(broker_state.read_json(pending)) if pending.exists() else set()
+        if ended is not None:
+            if ended not in groups:
+                return report
+            expired.update(path.name for _, path in groups.get(ended, []))
+        else:
+            for parent in (previews_folder(), players_folder()):
+                trash.extend(_trash_folders(parent))
+        remaining = set()
+        queue = folder()
+        for session, entries in groups.items():
+            ordinary = []
+            victims = []
+            for bucket, path in entries:
+                if (path / PIN).is_file():
+                    continue
+                if expire and path.name in expired:
+                    remaining.add(path.name)
+                    if ended is None or session == ended:
+                        victims.append((bucket, path))
+                elif ended is None:
+                    build_id = BUILD_FOLDER.fullmatch(path.name)["build_id"]
+                    if (queue / f"{build_id}.request.json").exists() or (queue / f"{build_id}.building.json").exists():
+                        continue
+                    if _record(queue / f"{build_id}.result.json").get("ok") is False:
+                        victims.append((bucket, path))
+                    else:
+                        ordinary.append((bucket, path))
+            if ended is None:
+                victims.extend(sorted(ordinary, key=_build_order)[:-keep])
+            for bucket, build in victims:
+                if _key(build) in busy or (build / PIN).is_file():
+                    continue
+                destination = build.with_name(TRASH_PREFIX + build.name)
+                try:
+                    os.rename(build, destination)
+                except OSError as error:
+                    logging.warning("Build still in use or unavailable %s: %s", build, error)
+                    continue
+                remaining.discard(build.name)
+                report[bucket].append(build.name)
+                trash.append(destination)
+        if remaining:
+            broker_state.write_json(pending, sorted(remaining))
+        elif pending.exists():
+            pending.unlink()
+    if ended is None:
+        _remove_trash(trash)
+    elif trash:
+        # A large player can take longer to unlink than the host allows its SessionEnd hook.
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--empty-trash"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     return report
 
 
@@ -428,10 +490,15 @@ def prune_results(max_age, now=None):
 def preview(requested_by, refresh=False):
     """Use the last successful preview, or share one pending build across sessions."""
     try:
-        return _preview(requested_by, refresh)
+        result = _preview(requested_by, refresh)
     except LowDiskSpace:
         _prune_quietly()  # outside the queue lock, see _preview
-        return _preview(requested_by, refresh)
+        result = _preview(requested_by, refresh)
+    if result["state"] == "ready":
+        _prune_quietly()
+        if not Path(result["output"]).is_file():
+            return _preview(requested_by, refresh)
+    return result
 
 
 def _preview(requested_by, refresh):
@@ -500,3 +567,9 @@ SCHEMA = {"type": "object", "properties": {
 
 ID_SCHEMA = {"type": "object", "properties": {"build_id": {"type": "string"}}, "required": ["build_id"],
              "additionalProperties": False}
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--empty-trash"]:
+    for parent in (previews_folder(), players_folder()):
+        if parent.resolve() == parent.absolute():
+            _remove_trash(_trash_folders(parent))

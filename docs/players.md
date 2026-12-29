@@ -5,6 +5,20 @@ Part of [Worktree Broker for Unity](../README.md).
 There are two ways to run a built player from a worktree. Bot matches use the player route. Driving a development
 build uses Unity Pipeline's runtime server, and works on every route.
 
+## Automatic window placement
+
+On Windows the broker places new windowed players in a 2×2 grid shared by sessions. The default is the secondary
+monitor first, then other monitors. Select **Machine → Player windows · 2×2** in the dashboard to choose primary,
+secondary, a specific display or Off. Clear **Use other monitors when full** to limit placement to one screen.
+Settings are saved locally in `.runs/player-layout.json` and apply on the next launch. On a single display, choose
+Primary to enable tiling. If all allowed slots are taken the new window keeps its normal launch position.
+
+Slots fill left to right, top to bottom. Closing a player releases its slot without moving other windows. The
+broker fits a 16:9 game view inside each quadrant, accounting for scaling, borders and the taskbar. This can
+change capture dimensions. Choose Off before tests that require exact pixel dimensions. Explicit fullscreen
+and headless launches skip placement. Moving a player or using Alt+Enter after placement does not retile it.
+The run folder's `window.json` records the display and slot, or why placement was skipped.
+
 ## Bot matches (player route)
 
 `bot_start` launches the prepared player configured in `routes.json`, using `project.json` `player.executable` with its

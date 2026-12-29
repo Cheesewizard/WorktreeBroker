@@ -93,7 +93,8 @@
     "roots": ["Assets/MyGame"]
   },
   "builds": {
-    "keep": 5,
+    "keep": 1,
+    "delete_on_session_end": true,
     "min_free_gb": 10
   },
   "commit": {

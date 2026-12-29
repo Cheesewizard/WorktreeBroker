@@ -131,7 +131,7 @@ limits. `python housekeeping.py` forces a pass. What is kept:
   player still running stay even beyond that. Change it with `player.keep_captures` and `player.max_captures_gb` in
   `project.json`; `0` keeps only the last day's;
 - session files, except Closed ones older than a day and any untouched for 7 days.
-- player builds in `Builds/Previews` and `Builds/Players`: up to `builds.keep` per session (default 5) across both, see
+- player builds in `Builds/Previews` and `Builds/Players`: the latest unmarked build per session until close by default, plus all `KEEP` builds. See
   [Where builds go](builds.md#where-builds-go).
 
 **Editor guard** (the package's `WorktreeBroker.Editor.EditorIdleGuard`, inside Unity; see "Editor side" in

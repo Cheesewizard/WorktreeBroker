@@ -94,7 +94,7 @@ def test_prune_keeps_at_most_keep_per_session_and_shared_buckets(queue, monkeypa
     assert second_folder.exists() and third_folder.exists()
 
 
-def test_prune_keeps_busy_and_newest_incoming_build_over_session_limit(queue, monkeypatch):
+def test_prune_preserves_latest_completed_build_while_replacement_is_pending(queue, monkeypatch):
     monkeypatch.setattr(builds.broker_state, "PROJECT", {"builds": {"keep": 1}})
     old_id, old_folder = _completed_player(monkeypatch, "session-a", build_id="20261101-120000-aaaaaa")
     new_id, new_folder = _completed_player(monkeypatch, "session-a", build_id="20261102-120000-bbbbbb")
@@ -102,50 +102,106 @@ def test_prune_keeps_busy_and_newest_incoming_build_over_session_limit(queue, mo
     incoming = builds.request("Game.exe", build_id="20261103-120000-cccccc", prune_now=False)
     incoming_folder = Path(builds.state(incoming)["output"]).parent
     monkeypatch.setattr(builds, "_busy_folders", lambda: {builds._key(old_folder), builds._key(incoming_folder)})
-    assert builds.prune()["players"] == [new_folder.name]
-    assert old_folder.exists() and not new_folder.exists()
+    assert builds.prune()["players"] == []
+    assert old_folder.exists() and new_folder.exists()
     assert builds.state(incoming)["state"] == "queued"
     _complete_request(incoming)
     monkeypatch.setattr(builds, "_busy_folders", set)
-    assert builds.prune()["players"] == [old_folder.name]
+    assert builds.prune()["players"] == [old_folder.name, new_folder.name]
     assert incoming_folder.is_dir()
 
 
-def test_overnight_rotation_reserves_slots_per_chat(queue, monkeypatch):
-    monkeypatch.setattr(builds.broker_state, "PROJECT", {"builds": {"keep": 5}})
+def test_failed_replacement_does_not_displace_working_player(queue, monkeypatch):
+    monkeypatch.setattr(builds.broker_state, "PROJECT", {})
+    monkeypatch.setattr(builds, "_busy_folders", set)
+    _, working = _completed_player(monkeypatch, "chat", build_id="20261101-120000-aaaaaa")
+    failed, partial = _completed_player(monkeypatch, "chat", build_id="20261102-120000-bbbbbb")
+    (queue / f"{failed}.result.json").write_text(json.dumps({"ok": False}))
+    assert not builds.wait(failed)["ok"]
+    assert working.exists() and not partial.exists()
+
+
+def test_default_keeps_latest_unmarked_and_every_pin(queue, monkeypatch):
+    monkeypatch.setattr(builds.broker_state, "PROJECT", {})
+    monkeypatch.setattr(builds, "_busy_folders", set)
+    paths = [_fake_build(builds.players_folder(), f"2026110{day}-120000-abcdef") for day in range(1, 5)]
+    for path in (paths[0], paths[3]):
+        (path / builds.PIN).touch()
+    assert builds.prune()["players"] == [paths[1].name]
+    assert [path.exists() for path in paths] == [True, False, True, True]
+
+
+@pytest.mark.parametrize("source,variable", [("claude", "CLAUDE_CODE_SESSION_ID"), ("codex", "CODEX_THREAD_ID")])
+def test_session_end_only_expires_own_unmarked_outputs(queue, monkeypatch, source, variable):
+    monkeypatch.setattr(builds.broker_state, "PROJECT", {})
+    monkeypatch.setattr(builds, "_busy_folders", set)
+    monkeypatch.setattr(builds.subprocess, "Popen", lambda *args, **kwargs: None)
+    tag = builds._session_tag(f"{variable}:chat")
+    preview = _fake_build(builds.previews_folder(), f"20261101-120000-aaaaaa~{tag}")
+    pin = _fake_build(builds.players_folder(), f"20261102-120000-bbbbbb~{tag}", "KEEP")
+    other = _fake_build(builds.players_folder(), "20261103-120000-cccccc~1111111111111111")
+    player = _fake_build(builds.players_folder(), f"20261104-120000-dddddd~{tag}-test")
+    builds.session_ended(source, "chat")
+    assert not preview.exists() and not player.exists()
+    assert pin.exists() and other.exists()
+    builds.prune()
+    assert not list(builds.previews_folder().iterdir())
+
+
+def test_session_end_defers_busy_and_queued_without_expiring_reopened_chat(queue, monkeypatch):
+    monkeypatch.setattr(builds.broker_state, "PROJECT", {"builds": {"keep": 3}})
+    key = "CODEX_THREAD_ID:chat"
+    _, busy = _completed_player(monkeypatch, key, build_id="20261101-120000-aaaaaa")
+    incoming = builds.request("Game.exe", build_id="20261102-120000-bbbbbb", prune_now=False)
+    queued = Path(builds.state(incoming)["output"]).parent
+    monkeypatch.setattr(builds, "_busy_folders", lambda: {builds._key(busy), builds._key(queued)})
+    builds.session_ended("codex", "chat")
+    assert busy.exists() and builds.state(incoming)["state"] == "queued"
+    _complete_request(incoming)
+    _, resumed = _completed_player(monkeypatch, key, build_id="20261103-120000-cccccc")
+    monkeypatch.setattr(builds, "_busy_folders", set)
+    builds.prune()
+    assert not busy.exists() and not queued.exists() and resumed.exists()
+    assert not (builds.root() / ".expired-builds.json").exists()
+
+
+def test_only_anonymous_brokers_expire_builds_on_disconnect(queue, monkeypatch):
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
-    folders = {"a": [], "b": []}
-    for day in range(1, 7):
-        for chat in folders:
-            monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", chat)
-            build_id = builds.request("Game.exe", build_id=f"202611{day:02}-120000-{chat * 6}")
-            paths = folders[chat]
-            if day == 6:
-                # A has five pins, B has one older pin and four ordinary builds.
-                assert not paths[0 if chat == "a" else 1].exists()
-                assert sum(path.exists() for path in paths) == 4
-            paths.append(_complete_request(build_id))
-            if day <= 5 and (chat == "a" or day == 1):
-                (paths[-1] / "KEEP").touch()
-    assert len(list(builds.players_folder().iterdir())) == 10
-    assert builds.prune() == {"players": [], "previews": []}
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    monkeypatch.setattr(builds.presence, "current", lambda: {"pid": 321, "started": 123})
+    calls = []
+    monkeypatch.setattr(builds, "prune", lambda *, ended: calls.append(ended))
+    builds.server_ended()
+    monkeypatch.setenv("CODEX_THREAD_ID", "chat")
+    builds.server_ended()
+    assert calls == [builds._session_tag("broker:321:123")]
 
 
-def test_prune_removes_idle_pinned_after_idle_unpinned_and_defers_busy_excess(queue, monkeypatch):
-    monkeypatch.setattr(builds.broker_state, "PROJECT", {"builds": {"keep": 1}})
-    old_id, old_folder = _completed_player(monkeypatch, "session-a", build_id="20261101-120000-aaaaaa")
-    pinned_id, pinned_folder = _completed_player(monkeypatch, "session-a", build_id="20261102-120000-bbbbbb")
-    (pinned_folder / builds.PIN).touch()
-    busy_id, busy_folder = _completed_player(monkeypatch, "session-a", build_id="20261103-120000-cccccc")
-    monkeypatch.setattr(builds, "_busy_folders", lambda: {builds._key(busy_folder)})
+def test_project_can_disable_close_cleanup(queue, monkeypatch):
+    monkeypatch.setattr(builds.broker_state, "PROJECT", {"builds": {"delete_on_session_end": False}})
+    _, player = _completed_player(monkeypatch, "CODEX_THREAD_ID:chat", build_id="20261101-120000-aaaaaa")
+    builds.session_ended("codex", "chat")
+    builds.prune()
+    assert player.exists()
 
-    report = builds.prune()
 
-    assert not old_folder.exists()
-    assert not pinned_folder.exists()
-    assert busy_folder.exists()
-    assert old_folder.name in report["players"]
-    assert pinned_folder.name in report["players"]
+def test_hook_expires_builds_only_on_session_end(queue, monkeypatch):
+    import io
+    import session_hook
+    import turn_end
+
+    root = queue.parents[2]
+    monkeypatch.setattr(builds.broker_state, "SESSIONS", root / ".sessions")
+    monkeypatch.setattr(turn_end, "finish", lambda chain: None)
+    monkeypatch.setattr(builds.presence, "ancestors", list)
+    calls = []
+    monkeypatch.setattr(builds, "session_ended", lambda *args: calls.append(args))
+    monkeypatch.setattr(sys, "argv", ["session_hook.py", "--worktree", str(root)])
+    for event in ("Stop", "Interrupt", "SessionEnd"):
+        payload = {"hook_event_name": event, "session_id": "chat", "cwd": str(root)}
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+        session_hook.main()
+    assert calls == [("codex", "chat")]
 
 
 def test_prune_unattributed_folders_share_one_group(queue, monkeypatch):
@@ -157,20 +213,6 @@ def test_prune_unattributed_folders_share_one_group(queue, monkeypatch):
 
     assert not folders[0].exists()
     assert folders[1].exists() and folders[2].exists()
-
-
-def test_all_pinned_old_build_does_not_block_new_unpinned_build(queue, monkeypatch):
-    monkeypatch.setattr(builds.broker_state, "PROJECT", {"builds": {"keep": 1}})
-    _, old_folder = _completed_player(monkeypatch, "session-a", build_id="20261101-120000-aaaaaa")
-    (old_folder / builds.PIN).touch()
-    _, new_folder = _completed_player(monkeypatch, "session-a", build_id="20261102-120000-bbbbbb")
-    monkeypatch.setattr(builds, "_busy_folders", lambda: set())
-
-    report = builds.prune()
-
-    assert not old_folder.exists()
-    assert new_folder.exists()
-    assert old_folder.name in report["players"]
 
 
 def test_shared_pending_preview_keeps_creator_ownership_after_queue_files_expire(queue, monkeypatch):

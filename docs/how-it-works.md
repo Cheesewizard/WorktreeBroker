@@ -57,8 +57,8 @@ Start any session by calling `worktree_capabilities`: it says which route you're
   `preview_start` does the same with its cached preview. The result lists changed assets the player doesn't show. It
   needs a Mono development build and a `code_swap` section in `project.json`. See [Code swap](code-swap.md).
 - **Queued player builds.** `build_player` queues a player build in the main editor. Each request is its own file, so two
-  chats can't overwrite each other's, and the editor builds them one at a time while it is idle. Each session keeps up to
-  five builds across players and previews. With code swap on, a development build that only C# asks for is turned down
+  chats can't overwrite each other's, and the editor builds them one at a time while it is idle. By default each session keeps
+  its newest unmarked build until close, plus any builds marked `KEEP`. With code swap on, a development build that only C# asks for is turned down
   unless the chat gives a `reason`. See [Player builds](builds.md).
 - **Live UI reloads from a worktree.** A worktree chat edits a `.uss` stylesheet, or the body of a C# view method tagged
   `[MethodReload]`, then calls `ui_live_reload`. The running game in the main editor picks up the change in memory and the

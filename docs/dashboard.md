@@ -23,7 +23,9 @@ column; a widget per square and row line was tried and made pages open twice as 
   player". Three status cells ("Nothing needs you", "Editor free", "Room for 1 more player"), each with a line of detail
   and its state's colour on the edge, tinted when it is a problem; click one for its page. Then every live chat (and any
   not closed in the last 6 h), named by its own title, with its state, worktree, last Unity call and when it last changed;
-  double-click one to open it on the Worktrees page. Below, on the left, the 40 newest broker calls (double-click for the
+  select a chat and use **Jump to window**, double-click it or press Enter to open its player. If it has several,
+  choose by preset and PID. Double-clicking a chat with no window opens its Worktrees row.
+  Below, on the left, the 40 newest broker calls (double-click for the
   Activity page). On the right, the shared editor (a state pill, and only the lines that say something: a running call,
   the lease, Play mode, the compile, when it was last used; **Free the editor** appears only when there is Play mode or a
   lease to end) and the machine (RAM, reserved memory and the discrete GPU's video memory; a warning only for a problem
@@ -40,7 +42,9 @@ column; a widget per square and row line was tried and made pages open twice as 
   editor calls, problems or guard actions; the summary gives the last hour's calls, failures and longest call. The logs
   are checked every 3 s but parsed only when their size or modification time changed, and the table is rebuilt only
   while the Activity page is showing; on other pages only the rail badge is recounted.
-- **Machine.** First what can be started and what limits it. Then one card each for CPU, memory and every GPU, with its
+- **Machine.** First what can be started and what limits it. **Player windows · 2×2** selects the target display
+  for [new players](players.md#automatic-window-placement) across sessions. **Use other monitors when full** enables
+  overflow. Then one card each for CPU, memory and every GPU, with its
   graph and main figures (copies of one GPU that DXGI lists under extra LUIDs without memory counters are folded; a GPU
   Windows reports as integrated has its always-full carve-out drawn grey, not red). Then every Unity process with its
   helpers and GPU memory. Then, in the same columns as the cards, who uses them: the busiest processes, storage (the page
@@ -64,7 +68,8 @@ sort to the top:
 A worktree row shows its most urgent chat state, with a count when several share it. Rows with a chat that needs
 you or is working open automatically. "Last activity" is relative ("3 min ago"). **Click any column header to sort by
 it, and again to reverse**; an arrow marks the current sort (default: AI session, most urgent first). Double-click a row with a Unity window (or press **Jump to window**) to bring that window forward. It
-checks first that the window still belongs to the same process.
+checks first that the window still belongs to the same process. A chat row shows only its own players, or its leased
+editor if it has no player. Select the parent worktree to see all of its windows.
 
 Under the title, the **main editor line** says whether the shared editor is free: *free (not in Play mode)*,
 *in Play mode N min*, *compiling*, or *not answering* (closed, busy or reloading). It adds when a broker call last used

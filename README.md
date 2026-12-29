@@ -121,9 +121,10 @@ Talk to your chat as usual. It picks the tools.
 | "Commit your work" | It commits its own files only. The broker never pushes. |
 | "Work through this list overnight" | It does one task after another: change, run, look, commit. The broker cleans up behind it. |
 
-**Cleaning up.** Players stop when a chat's turn ends or after 10 idle minutes. Each chat keeps up to 5 builds, and the newest
-500 screenshots are kept. Copy anything you want for longer out of the `Builds` folder;
-[what is kept](docs/shared-editor.md#activity-log-and-the-editor-guard) has the full list.
+**Cleaning up.** Players stop when a chat's turn ends or after 10 idle minutes. By default each chat keeps its latest
+build until the session closes. A `KEEP` file inside a build folder protects it indefinitely. Projects can change
+[build retention](docs/builds.md#where-builds-go). The broker also keeps the latest 500 screenshots. See
+[what is kept](docs/shared-editor.md#activity-log-and-the-editor-guard) for the full list.
 
 **Updating.** Run `git submodule update --remote tools/WorktreeBroker`, then `install.py all` again. Chats that are already open keep
 the old version and say so: reconnect the broker in each (Claude Code: `/mcp`).

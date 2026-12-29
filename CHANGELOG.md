@@ -4,6 +4,9 @@ Worktree Broker for Unity.
 
 ## Unreleased
 
+- Projects now keep one unmarked build per session by default and delete remaining unmarked builds on session close.
+  Configure `builds.keep` and `builds.delete_on_session_end` in `project.json`. A `KEEP` file always protects a build.
+
 - **The Unity project can be in a subfolder of its repository** (`client/MyGame`, say). `project_path` in `project.json` names
   the folder, and `python install.py config` finds it for a new install
   ([how it works](docs/configuration.md#a-project-in-a-subfolder)). Nothing changes for a project at the top.

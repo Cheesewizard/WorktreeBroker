@@ -360,7 +360,7 @@ def snapshot(rows=None):
         if row is not None and run["pid"] in windows and player_running(run):
             row["windows"].append(dict(
                 windows[run["pid"]], kind="Player", started_at=run["process_started_at"],
-                run_id=run["run_id"],
+                run_id=run["run_id"], owner=run.get("owner"), preset=run.get("preset"),
             ))
 
     import presence
@@ -409,7 +409,8 @@ def chats(servers, sessions, lease_pid=None, now=None):
         if not detail:
             detail = "no tool calls yet" if not server.get("last_call") else f"last tool: {server.get('last_tool')}"
         result.append({"id": f"pid:{server['pid']}", "label": presence.client_label(server.get("client")),
-                       "title": session_title(match), "state": state, "updated_at": last, "detail": detail,
+                       "broker_started": server.get("started"), "title": session_title(match),
+                       "state": state, "updated_at": last, "detail": detail,
                        "busy": bool(server.get("busy")), "last_tool": server.get("last_tool"),
                        "last_call": server.get("last_call"), "holds_lease": lease_pid == server["pid"],
                        "session": match})
@@ -521,6 +522,7 @@ def record_session(payload, root, source="codex"):
         "ancestors": _ancestors(),
         "updated_at": time.time(),
     })
+    return True
 
 
 def _ancestors():

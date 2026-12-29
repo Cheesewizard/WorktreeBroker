@@ -38,6 +38,7 @@ import psutil
 
 import broker_state
 import capture_view
+import player_layout
 import turn_end
 
 DESCRIPTOR = ".unity-pipeline-runtime-port"
@@ -127,6 +128,7 @@ def start(executable, preset=None, arguments=(), started_by="", worktree=None, p
                     raise RuntimeError("Another player from this folder is still starting; try again shortly") from None
                 time.sleep(0.25)
         try:
+            command = player_layout.launch_arguments(command)
             process = _launch(command, exe.parent, env)
             info = {"run_id": run_id, "pid": process.pid, "process_started_at": psutil.Process(process.pid).create_time(),
                     "executable": str(exe), "preset": preset, "arguments": command[1:], "log": str(log),
@@ -152,6 +154,7 @@ def start(executable, preset=None, arguments=(), started_by="", worktree=None, p
         info["pipeline"] = True
         info["port"] = descriptor["port"]
         info["token"] = descriptor["evalToken"]
+    info["window"] = player_layout.place(info, directory)
     broker_state.write_json(directory / "run.json", info)
     watch_note = _start_watchdog(run_id)
     if watch_note:
@@ -437,6 +440,11 @@ def watch(run_id):
         except OSError:
             return  # another watchdog already watches this run
         broker_state.write_json(directory / "watchdog.json", _owner())
+        # Already-connected brokers launch this file afresh for each new player.
+        if not (directory / "window.json").exists():
+            info = _load(run_id)
+            if "arguments" in info and time.time() - info["started"] < START_SECONDS + 10:
+                player_layout.place(info, directory)
         while True:
             try:
                 if watch_once(run_id):

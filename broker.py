@@ -41,6 +41,7 @@ import freshness
 import commit as commit_tool
 import builds
 import players
+import player_layout
 
 
 HERE = Path(__file__).resolve().parent
@@ -907,6 +908,7 @@ def launch_match(root, route, runs):
         arguments += ["-broker-patch", str(directory / "Patch.dll")]
     else:
         arguments += [fill(part, **values) for part in PLAYER.get("host_arguments", [])]
+    arguments = player_layout.launch_arguments(arguments)
     with open(os.devnull, "r+b") as null:
         process = subprocess.Popen(
             arguments, cwd=player.parent, stdin=null, stdout=null, stderr=null,
@@ -915,8 +917,9 @@ def launch_match(root, route, runs):
         "run_id": run_id, "pid": process.pid, "worktree": str(root),
         "process_started_at": psutil.Process(process.pid).create_time(),
         "build_provenance": "Existing player data. Exact build revision has not been verified.",
-        "player": str(player), "log": str(log),
+        "player": str(player), "log": str(log), "owner": players._owner(), "arguments": arguments[1:],
     }
+    info["window"] = player_layout.place(info, directory)
     write_json(directory / "run.json", info)
     if startup_patch:
         try:
@@ -1271,7 +1274,14 @@ async def serve(server):
             lease.release()  # a closing chat never leaves the editor reserved
         except Exception:  # noqa: BLE001 - shutting down
             pass
-        presence.unregister()
+        try:
+            builds.server_ended()
+        except Exception:
+            import logging
+
+            logging.exception("Could not expire session builds")
+        finally:
+            presence.unregister()
 
 
 def _quietly(function):

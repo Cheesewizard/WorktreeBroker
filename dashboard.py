@@ -27,6 +27,7 @@ from tkinter import ttk
 
 import dashboard_ui as ui
 import editor_state
+import player_layout
 from broker_state import EDITOR_FILES, HERE, PROJECT_NAME, routes as configured_routes, REPOSITORY, STATE_PRIORITY, ai_status, read_json, snapshot, worktrees, write_json
 from session_control import inspect, pause, recover_next, resume, session_host
 from windows import confirm_focus, jump_to_window
@@ -34,6 +35,24 @@ from windows import confirm_focus, jump_to_window
 GIB = 1024 ** 3
 SETTINGS = HERE / ".runs" / "dashboard.json"  # {"theme": one of ui.THEME_CHOICES}
 GPU_USERS_ON_CARD = 4  # Machine page GPU cards: the biggest few processes, one line each
+
+
+def chat_windows(row, chat):
+    """Only players launched by this particular broker process, even on a shared checkout."""
+    result = []
+    for window in row["windows"]:
+        owner = window.get("owner") or {}
+        if (window["kind"] == "Player" and chat["id"] == f"pid:{owner.get('pid')}"
+                and chat.get("broker_started") is not None and owner.get("started") is not None
+                and abs(chat["broker_started"] - owner["started"]) < 1):
+            result.append(window)
+    if not result and chat["holds_lease"]:
+        return [window for window in row["windows"] if window["kind"] == "Editor"]
+    return result
+
+
+def window_label(windows):
+    return ", ".join(f"{w.get('preset') or w['kind']} {w['pid']}" for w in windows)
 
 
 def refresh_failure_text(error, since, attempts, have_list=False):
@@ -326,16 +345,22 @@ class Dashboard:
 
         chats = ui.Card(page, "Chats")
         chats.pack(fill="x")
+        self.chat_jump = ttk.Button(chats.header, text="Jump to window", command=self.open_chat_worktree,
+                                    state="disabled")
+        self.chat_jump.pack(side="right", padx=(ui.px(12), 0))
         self.chats_count = ttk.Label(chats.header, text="", style="CardMuted.TLabel")
         self.chats_count.pack(side="right")
         frame, self.chat_tree = ui.scrolled_tree(chats, (
             ("chat", "Chat", 210, "w"), ("state", "State", 110, "w"), ("worktree", "Worktree", 110, "w"),
-            ("unity", "Last Unity call", 190, "w"), ("when", "Updated", 80, "w")), height=3, show="headings",
+            ("unity", "Last Unity call", 190, "w"), ("when", "Updated", 80, "w"),
+            ("window", "Window", 135, "w")), height=3, show="headings",
             marks="state")
         frame.pack(fill="x")
         self.chat_empty = ttk.Label(chats, text="No AI chat is active. Chats appear here as soon as they connect "
                                     "to the broker or a hook reports.", style="CardMuted.TLabel")
         self.chat_tree.bind("<Double-1>", self.open_chat_worktree)
+        self.chat_tree.bind("<Return>", self.open_chat_worktree)
+        self.chat_tree.bind("<<TreeviewSelect>>", self.update_chat_jump)
 
         # What the chats have been doing on the left; the two things they share, the editor and the machine, on the right.
         lower = ttk.Frame(page)
@@ -531,11 +556,16 @@ class Dashboard:
             chat["id"].startswith("pid:") or now - chat["updated_at"] < RECENT_SECONDS)]
         chats.sort(key=lambda chat: (STATE_PRIORITY.index(chat["state"]) if chat["state"] in STATE_PRIORITY else 99,
                                      -chat["updated_at"]))
+        selected = self.chat_tree.selection()
         self.chat_tree.delete(*self.chat_tree.get_children())
         for chat in chats:
             self.chat_tree.insert("", "end", iid="ov:" + chat["id"], values=(
                 self.chat_name(chat), ui.state_text(chat["state"]), chat["worktree"], self.unity_text(chat, now),
-                ago(chat["updated_at"], now)), tags=(ui.state_key(chat["state"]),))
+                ago(chat["updated_at"], now), window_label(chat_windows(self.rows[chat["worktree_path"]], chat))),
+                tags=(ui.state_key(chat["state"]),))
+        if selected and self.chat_tree.exists(selected[0]):
+            self.chat_tree.selection_set(selected[0])
+            self.chat_tree.focus(selected[0])
         if chats:
             self.chat_empty.pack_forget()
         else:
@@ -574,10 +604,25 @@ class Dashboard:
             return f"{chat['label']} · pid {chat['id'][4:]}"
         return f"{chat['label']} · {chat['id'].split(':', 1)[-1][-4:]}"
 
-    def open_chat_worktree(self, event):
-        item = self.chat_tree.identify_row(event.y)
-        chat = next((c for c in self.all_chats() if "ov:" + c["id"] == item), None)
+    def overview_chat(self, event=None):
+        selected = self.chat_tree.selection()
+        item = selected[0] if selected else None
+        if event and event.keysym != "Return":
+            item = self.chat_tree.identify_row(event.y)
+        return next((c for c in self.all_chats() if "ov:" + c["id"] == item), None)
+
+    def update_chat_jump(self, event=None):
+        chat = self.overview_chat()
+        ready = chat and chat_windows(self.rows[chat["worktree_path"]], chat)
+        self.chat_jump.configure(state="normal" if ready else "disabled")
+
+    def open_chat_worktree(self, event=None):
+        chat = self.overview_chat(event)
         if chat:
+            windows = chat_windows(self.rows[chat["worktree_path"]], chat)
+            if windows:
+                self.jump_windows(windows)
+                return
             self.show_idle.set(True)
             self.show_page("worktrees")
             self.update_rows(list(self.rows.values()))
@@ -697,7 +742,8 @@ class Dashboard:
                     continue
                 child = "chat:" + chat["id"]
                 children.discard(child)
-                details = (self.unity_text(chat, now), ui.state_text(chat["state"]), ago(chat["updated_at"], now), "")
+                details = (self.unity_text(chat, now), ui.state_text(chat["state"]), ago(chat["updated_at"], now),
+                           window_label(chat_windows(row, chat)))
                 tag = (ui.state_key(chat["state"]),)
                 if self.tree.exists(child):
                     self.tree.item(child, text=self.chat_name(chat), values=details, tags=tag)
@@ -741,7 +787,10 @@ class Dashboard:
 
     def selected_windows(self):
         row = self.selected_row()
-        return row["windows"] if row else []
+        if not row:
+            return []
+        chat = self.selected_chat()
+        return chat_windows(row, chat) if chat else row["windows"]
 
     def selected_sessions(self):
         row = self.selected_row()
@@ -1129,6 +1178,7 @@ class Dashboard:
         self.capacity_basis.pack(anchor="w", fill="x", pady=(ui.px(2), ui.px(12)))
         for label in (self.capacity, self.capacity_basis):
             label.bind("<Configure>", lambda event, label=label: label.configure(wraplength=event.width))
+        self.build_window_controls(page)
         self.disk_note = ""
         self.graph_history = deque(maxlen=65)
         self.graphs = {}
@@ -1201,6 +1251,35 @@ class Dashboard:
                      padx=(ui.px(24) if position % 4 else 0, 0), pady=(ui.px(18) if position >= 4 else 0, 0))
         section.header.bind("<Configure>", lambda event: section.title.configure(wraplength=max(ui.px(100), event.width)))
         return section
+
+    def build_window_controls(self, page):
+        bar = ttk.Frame(page)
+        bar.pack(fill="x", pady=(0, ui.px(12)))
+        ttk.Label(bar, text="Player windows · 2×2").pack(side="left")
+        choices = {"Secondary monitor": "secondary", "Primary monitor": "primary", "Off": "off"}
+        for display in player_layout.monitors():
+            x, y, right, bottom = display["Monitor"]
+            name = display["Device"].split("\\")[-1]
+            role = "primary" if display["Flags"] & 1 else "secondary"
+            choices[f"{name} · {right-x}×{bottom-y} · {role}"] = display["Device"]
+        layout = player_layout.settings()
+        if layout["monitor"] not in choices.values():
+            choices[f"{layout['monitor']} (disconnected)"] = layout["monitor"]
+        monitor = ttk.Combobox(bar, values=list(choices), width=34, state="readonly")
+        monitor.current(list(choices.values()).index(layout["monitor"]))
+        monitor.pack(side="left", padx=ui.px(10))
+        overflow = tk.BooleanVar(bar, value=layout["overflow"])
+
+        def save(event=None):
+            choice = choices[monitor.get()]
+            write_json(player_layout.SETTINGS, {"monitor": choice, "overflow": overflow.get()})
+            checkbox.configure(state="disabled" if choice == "off" else "normal")
+            self.message.set("Window layout saved for new broker players in all sessions.")
+
+        checkbox = ttk.Checkbutton(bar, text="Use other monitors when full", variable=overflow, command=save,
+                                   state="disabled" if layout["monitor"] == "off" else "normal")
+        checkbox.pack(side="left")
+        monitor.bind("<<ComboboxSelected>>", save)
 
     def fit_machine_columns(self, cards):
         """Share the width between the cards there are, so one GPU doesn't leave a quarter of the page empty."""
@@ -1751,13 +1830,15 @@ class Dashboard:
             self.jump()
 
     def jump(self):
-        windows = self.selected_windows()
+        self.jump_windows(self.selected_windows())
+
+    def jump_windows(self, windows):
         if len(windows) == 1:
             self.activate(windows[0])
         elif windows:
             menu = tk.Menu(self.root, tearoff=False)
             for window in windows:
-                menu.add_command(label=f"{window['kind']} · {window['title']} · PID {window['pid']}",
+                menu.add_command(label=f"{window.get('preset') or window['kind']} · {window['title']} · PID {window['pid']}",
                                  command=lambda window=window: self.activate(window))
             menu.post(self.root.winfo_pointerx(), self.root.winfo_pointery())
 

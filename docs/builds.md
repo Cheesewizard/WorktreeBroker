@@ -102,16 +102,30 @@ build id, so they sort by time and match `build_status`:
 | `Previews/<build id>~<session>/` | `preview_start`'s cached development players. |
 | `Players/<build id>~<session>[-label]/` | `build_player` requests whose `output` is a file name alone. |
 
-Each session has its own `builds.keep` limit (default 5) across both folders. Sessions do not share a cap.
-The suffix after `~` is a short hash of the host chat ID, or of the broker instance when the client supplies no ID.
-Reusing a cached or pending preview charges only the creator. Folders from before session tagging share a separate group.
+The project's `project.json` controls retention. The defaults are:
 
-A queued request reserves a slot. The newest build stays. The broker removes the oldest idle builds without a `KEEP`
-file first. If those are exhausted, it rotates out the oldest idle `KEEP` build so overnight work can continue.
-An idle preview can be discarded and rebuilt on demand. Copy releases you need permanently outside these folders.
+```json
+{
+  "builds": {
+    "keep": 1,
+    "delete_on_session_end": true
+  }
+}
+```
 
-Running, queued and in-progress builds count toward the limit and are never deleted. If every older slot is busy,
-the session can temporarily exceed the limit. Cleanup retries on the next request and during hourly housekeeping.
+Each session keeps its newest `keep` unmarked builds across both folders combined (minimum 1).
+A queued or failed replacement does not displace the latest completed build. Put a file named `KEEP` in a build folder to exempt it from both
+rotation and session cleanup. Removing that file makes the build eligible for normal rotation again.
+
+On the host's `SessionEnd` event the broker removes all that session's unmarked builds, including the newest.
+Set `delete_on_session_end` to `false` to retain the normal allowance after closing. Finishing or interrupting
+a turn does not close the session. Clients without a host chat ID use the broker instance as their session
+and expire its builds on orderly shutdown. If the host sends no close event, normal rotation still applies.
+
+The suffix after `~` identifies the creator. Reusing a preview does not transfer ownership.
+Untagged builds share a rotation group and cannot be attributed to a closing session.
+Running, queued and in-progress outputs are protected. The next request or hourly housekeeping retries
+deferred cleanup by build name, even if the same chat has since reopened.
 
 A folder you put in `Previews/` or `Players/` by hand (any name that isn't a build id), and anything else you put
 under the builds folder, are never touched. An absolute `output` anywhere inside the builds folder is refused, because
