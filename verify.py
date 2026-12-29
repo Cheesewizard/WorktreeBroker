@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 
-from broker_state import HERE, PROJECT, REPOSITORY, fill
+from broker_state import HERE, PROJECT, REPOSITORY, fill, unity_root
 
 SLOTS = 2
 SLOT_WAIT_SECONDS = 15 * 60
@@ -142,7 +142,8 @@ def default_check():
 
 
 def _run_check(name, spec, root, folder, test_filter):
-    values = {"main": REPOSITORY, "worktree": root, "work": folder, "filter": test_filter or ""}
+    values = {"main": REPOSITORY, "worktree": root, "work": folder, "filter": test_filter or "",
+              "main_project": unity_root(), "project": unity_root(root)}
     log = folder / f"{name}.log"
     outputs, code, seconds, ran = [], 0, 0.0, 0
     for index, step in enumerate(spec.get("steps", [])):

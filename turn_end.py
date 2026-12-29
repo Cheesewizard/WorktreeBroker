@@ -76,9 +76,9 @@ def finish(hook_ancestors, now=None, stop_play_mode=True):
 
 def _stop_play_mode_if_playing():
     try:
-        from live_reload_tool import Pipeline, main_worktree
+        from live_reload_tool import Pipeline, main_project
 
-        pipeline = Pipeline(main_worktree())
+        pipeline = Pipeline(main_project())
         status = pipeline.request("/api/exec", {"command": "editor status", "parameters": {}}, timeout=3)
         result = status.get("result") if isinstance(status, dict) else None
         if isinstance(result, dict) and result.get("playMode") in {"playing", "paused"}:

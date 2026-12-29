@@ -63,7 +63,7 @@ edits show up there without touching the main checkout's files.
 You need:
 
 - Windows 10 or 11, git 2.26+, Python 3.12+ and [uv](https://docs.astral.sh/uv/)
-- Unity 6, with `Assets` at the root of the git repository
+- Unity 6, with the project in a git repository, at the top or [in a subfolder](docs/configuration.md#a-project-in-a-subfolder)
 - Claude Code or Codex
 - two packages in the Unity project: [`com.coplaydev.unity-mcp`](https://github.com/CoplayDev/unity-mcp), and
   `com.unity.pipeline` (1.0.0), which live reload, screenshots and testing in players all go through
@@ -149,7 +149,7 @@ It has a light and a dark theme, and also lists every worktree and every call to
 
 ## Good to know
 
-- **Windows only**, and the Unity project has to be at the root of its repository.
+- **Windows only** for now.
 - **Hot reload covers UI Toolkit views**: stylesheets that already exist, and the bodies of methods you tag with `[MethodReload]`.
   New files, new fields, scenes and prefabs need a normal compile or build ([what a view
   needs](docs/live-reload.md#ui-live-reload-ui_live_reload-ui_revert-ui_capture)).

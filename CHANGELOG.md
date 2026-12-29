@@ -2,6 +2,13 @@
 
 Worktree Broker for Unity.
 
+## Unreleased
+
+- **The Unity project can be in a subfolder of its repository** (`client/MyGame`, say). `project_path` in `project.json` names
+  the folder, and `python install.py config` finds it for a new install
+  ([how it works](docs/configuration.md#a-project-in-a-subfolder)). Nothing changes for a project at the top.
+- `verify` steps can use `{project}` and `{main_project}`, the Unity project's folder in the worktree and in the main checkout.
+
 ## 1.0.0 (2026-12-27)
 
 **Upgrading from 0.2.0:** restart the brokers of open chats, and run `python install.py claude` or `codex` again to update

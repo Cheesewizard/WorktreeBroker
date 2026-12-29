@@ -8,7 +8,7 @@ says which commit was checked out when it started, and a file's modification tim
 after that. So this works for builds made before it existed, and the Unity package (whose edits recompile the shared
 editor) stays as it is. Considered and not chosen: git run by the C# build queue at build time.
 
-What it looks at: `Assets` and `Packages` of the main checkout, without the files Unity rewrites by itself
+What it looks at: `Assets` and `Packages` of the main checkout's Unity project, without the files Unity rewrites by itself
 (shell_edits.is_tool_churn, for example `*.meta`). A file counts as changed since the build when it is uncommitted, or
 differs between the build's commit and HEAD, and was modified after the start. MARGIN_SECONDS before the start count as
 after it: steps the project's [BuildHandler] adds after Unity's own build make the start look later than it was.
@@ -65,13 +65,15 @@ def stamp(root, record):
     age = f"{minutes} min ago" if minutes < 120 else f"{minutes // 60} h ago" if minutes < 2880 else f"{minutes // 1440} days ago"
     known = {"built": time.strftime("%Y-%m-%d %H:%M", time.localtime(finished)), "minutes_ago": minutes}
     try:
+        from broker_state import in_checkout
         from shell_edits import is_tool_churn
 
+        watched = [in_checkout(folder) for folder in FOLDERS]
         commit = _commit_at(root, started)
-        status, _ = _git(root, "status", "--porcelain", "-uall", "-z", "--no-renames", "--", *FOLDERS)
+        status, _ = _git(root, "status", "--porcelain", "-uall", "-z", "--no-renames", "--", *watched)
         names = {entry[3:] for entry in status.split("\0") if len(entry) > 3}
         if commit:
-            committed, _ = _git(root, "diff", "--name-only", "-z", "--no-renames", commit, "HEAD", "--", *FOLDERS)
+            committed, _ = _git(root, "diff", "--name-only", "-z", "--no-renames", commit, "HEAD", "--", *watched)
             names |= {name for name in committed.split("\0") if name}
             known["commit"] = _git(root, "log", "-1", "--format=%h %s", commit)[0].strip()[:100]
         since, included = [], 0

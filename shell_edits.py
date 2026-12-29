@@ -133,7 +133,9 @@ def _take_stamp(session, tool_use_id, wait):
 
 def is_tool_churn(relative):
     """Files Unity or package tools rewrite on their own, which no chat's shell command should be blamed for."""
-    parts = relative.replace("\\", "/").casefold().split("/")
+    from broker_state import in_project
+
+    parts = in_project(relative.replace("\\", "/")).casefold().split("/")
     if parts[-1].endswith(".meta"):
         return True
     if "/".join(parts[-2:]) == "packages/packages-lock.json":

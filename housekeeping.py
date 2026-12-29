@@ -14,7 +14,7 @@ and deletes the rest:
 | player screenshots (`.runs/players/<run id>/capture-*.png`) | newest `player.keep_captures` (500) up to `player.max_captures_gb` (1) across all runs, and anything from the last day or a running player |
 | session files (`.sessions/*.json`) | everything but Closed ones older than a day and any untouched for 7 days |
 | player builds (`Builds/Previews/*`, `Builds/Players/*`) | `builds.keep` per session (default 5) across both, see builds.py |
-| build queue results (`<main>/Library/WorktreeBroker/builds/*.result.json`) | last 7 days, and the current preview's |
+| build queue results (`<Unity project>/Library/WorktreeBroker/builds/*.result.json`) | last 7 days, and the current preview's |
 | turn-end marks (`.runs/turns/<broker pid>.json`) | while that broker process is alive |
 | launch locks (`.runs/players/launch-*.lock`) | while a start holds one, and for an hour after |
 

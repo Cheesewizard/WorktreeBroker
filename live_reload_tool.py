@@ -14,6 +14,7 @@ import urllib.error
 import urllib.request
 from uuid import uuid4
 
+import broker_state
 from broker_state import HERE, PROJECT, fill, read_json
 import integrate
 import capture_view
@@ -77,10 +78,14 @@ CAPTURE_SCHEMA = {
 
 
 def main_worktree():
-    import broker_state
-
+    """The main checkout (git's top folder)."""
     route = broker_state.main_route()
     return Path(route["worktree"]).resolve()
+
+
+def main_project():
+    """The Unity project the shared editor has open."""
+    return broker_state.unity_root(main_worktree())
 
 
 class Pipeline:
@@ -119,7 +124,7 @@ class Pipeline:
 
 
 def checked_file(root, relative, suffix):
-    path = (root / relative).resolve(strict=True)
+    path = (root / broker_state.checkout_path(relative)).resolve(strict=True)
     if not path.is_relative_to(root) or path.suffix.lower() != suffix:
         raise ValueError(f"{relative}: expected a saved {suffix} file inside this worktree")
     return path
@@ -127,7 +132,7 @@ def checked_file(root, relative, suffix):
 
 def checked_style(root, relative):
     path = checked_file(root, relative, ".uss")
-    asset = path.relative_to(root).as_posix()
+    asset = broker_state.in_project(path.relative_to(root).as_posix())
     if not asset.startswith("Assets/"):
         raise ValueError(f"{relative}: stylesheets must be under Assets/")
     return asset, path
@@ -179,7 +184,7 @@ def live_reload(root, route_name, source=None, styles=(), backend="interpreter",
         raise ValueError("Give a .cs source, one or more .uss styles, or both")
     path = checked_file(root, source, ".cs") if source else None
     sheets = [checked_style(root, item) for item in styles]
-    pipeline = Pipeline(main_worktree())
+    pipeline = Pipeline(main_project())
     require_playing(pipeline)
     cursor = console_cursor(pipeline)
     summary = {"backend": backend}
@@ -225,7 +230,7 @@ def live_reload(root, route_name, source=None, styles=(), backend="interpreter",
 
 def revert_all():
     """Drops every live override: stylesheets back to the main project's files, C# reloads back to compiled code."""
-    pipeline = Pipeline(main_worktree())
+    pipeline = Pipeline(main_project())
     styles = (pipeline.run("script eval", code=editor_hook("style_revert"), timeout=60)
               if EDITOR_HOOKS.get("style_revert") else {"result": "no live-style hook configured"})
     # Not `script.methodreload cleanup`: it also requests a domain reload, too disruptive for a shared editor.
@@ -236,7 +241,7 @@ def revert_all():
 
 
 def capture_only(route_name, width=1280, height=720, view="fit", region=None, element=None):
-    pipeline = Pipeline(main_worktree())
+    pipeline = Pipeline(main_project())
     require_playing(pipeline)
     cursor = console_cursor(pipeline)
     shot, result = capture(pipeline, route_name, width, height)

@@ -17,6 +17,7 @@ from uuid import uuid4
 
 import anyio
 import psutil
+import broker_state
 from broker_state import MCP_SERVER, PROJECT, PROJECT_NAME, routes as configured_routes, argument, fill, ai_status, player_running, read_json, run_status, snapshot, worktrees, write_json
 
 from mcp import ClientSession, StdioServerParameters, types
@@ -92,9 +93,11 @@ def load_route(worktree):
     if not matches and any(Path(row["path"]).resolve() == root for row in worktrees()):
         key = sha256(str(root).casefold().encode()).hexdigest()[:16]
         matches = [{"kind": "source", "name": f"source-{key}"}]
-    if not (root / "Assets").is_dir():
-        raise RuntimeError(f"{root} has no Assets folder at its root. The broker needs the Unity project at the top of the "
-                           "git repository (a project in a subfolder isn't supported yet).")
+    project = broker_state.unity_root(root)
+    if not (project / "Assets").is_dir():
+        raise RuntimeError(f"{project} has no Assets folder, so it isn't a Unity project. If the project is in a subfolder of "
+                           "the repository, set project_path in the broker's project.json to that folder, for example "
+                           "\"client/MyGame\" (`python install.py config` works it out for a new install).")
     if len(matches) != 1:
         raise RuntimeError(f"Expected exactly one configured Unity worktree for {root}, found {len(matches)} in routes.json.")
     route = matches[0]
@@ -116,7 +119,7 @@ def check_development_branch(route):
 
 
 def matching_editor(root, instances):
-    assets = root / "Assets"
+    assets = (broker_state.unity_root(root) / "Assets").resolve()
     matches = [
         item for item in instances
         if item.get("status") == "running"
@@ -226,6 +229,10 @@ def capabilities(root, route):
         )
     return {
         "worktree": str(root),
+        **({"unity_project": str(broker_state.unity_root(root)),
+            "paths": "The Unity project is in a subfolder. The broker prints paths from the worktree's top, as git does. The "
+                     "sync and ui tools also take Assets/... paths; commit_paths needs the full path."}
+           if broker_state.PROJECT_PATH else {}),
         "target": route["kind"],
         "development_branch": route.get("development_branch"),
         "edit_policy": "Edit saved files in this worktree directly. A Git commit is optional.",
@@ -770,8 +777,8 @@ def apply_preview_patch(root, runs, run_id, source, artwork):
     patch = argument(process.cmdline(), "-broker-patch")
     if not patch:
         raise RuntimeError("The selected player was launched without the preview receiver")
-    source_path = (root / source).resolve(strict=True)
-    artwork_path = (root / artwork).resolve(strict=True)
+    source_path = (root / broker_state.checkout_path(source)).resolve(strict=True)
+    artwork_path = (root / broker_state.checkout_path(artwork)).resolve(strict=True)
     for path, extension in ((source_path, ".cs"), (artwork_path, ".png")):
         if not path.is_relative_to(root) or path.suffix.lower() != extension:
             raise ValueError(f"Expected a {extension} file inside this worktree")
@@ -886,7 +893,7 @@ def launch_match(root, route, runs):
         if not receiver.is_file():
             raise RuntimeError("The configured player does not have the startup patch receiver")
         for name in ("source", "artwork"):
-            source = (root / startup_patch[name]).resolve(strict=True)
+            source = (root / broker_state.checkout_path(startup_patch[name])).resolve(strict=True)
             if not source.is_relative_to(root):
                 raise RuntimeError("Startup patch files must be inside the worktree")
 

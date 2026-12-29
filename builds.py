@@ -1,11 +1,11 @@
 """Player builds through the main editor's build queue (unity-package/Editor/BuildQueue.cs; docs/builds.md).
 
-Each request is its own file in <main>/Library/WorktreeBroker/builds/, named by a fresh id, so two chats asking at once
+Each request is its own file in <Unity project>/Library/WorktreeBroker/builds/, named by a fresh id, so two chats asking at once
 never overwrite each other. The editor builds them one at a time, oldest first, while it is idle, and writes
 <id>.result.json. How the project builds (target, defines, extra files) is the project's own [BuildHandler] method.
 
 Where builds go (docs/builds.md, "Where builds go"): under the builds folder (project.json `builds.folder`, default
-<repo>/Builds) the broker manages two buckets, each holding one folder per build named by its build id:
+<Unity project>/Builds) the broker manages two buckets, each holding one folder per build named by its build id:
 
     Previews/<build id>~<session>/            preview_start's cached development players
     Players/<build id>~<session>[-label]/     build_player requests that pass only a file name
@@ -49,7 +49,8 @@ class LowDiskSpace(RuntimeError):
 
 
 def folder():
-    return Path(broker_state.main_route()["worktree"]).resolve() / "Library" / "WorktreeBroker" / "builds"
+    project = broker_state.unity_root(Path(broker_state.main_route()["worktree"]).resolve())
+    return project / "Library" / "WorktreeBroker" / "builds"
 
 
 def _settings():
@@ -59,9 +60,9 @@ def _settings():
 def root():
     configured = _settings().get("folder")
     if not configured:
-        return broker_state.REPOSITORY / "Builds"
+        return broker_state.unity_root() / "Builds"
     path = Path(configured)
-    return path if path.is_absolute() else broker_state.REPOSITORY / path
+    return path if path.is_absolute() else broker_state.unity_root() / path
 
 
 def previews_folder():
@@ -152,7 +153,7 @@ def request(output, development=False, target=None, requested_by=None, label=Non
     elif not _managed and _in_builds_folder(output_path):
         raise ValueError(f"An absolute output inside {root()} would escape its build limit. Pass the file name alone "
                          "(with a label to tell it apart) to build into Players, or an absolute path elsewhere.")
-    library = broker_state.REPOSITORY / "Library"
+    library = broker_state.unity_root() / "Library"
     if output_path.resolve().is_relative_to(library.resolve()):
         raise ValueError(f"Unity refuses player builds inside {library}. Pass the file name alone instead.")
     try:

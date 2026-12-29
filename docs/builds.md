@@ -94,7 +94,7 @@ This example handler pins the target and calls Unity's build itself. The signatu
 ## Where builds go
 
 Player builds are large, and chats build often: left wherever each chat chose, with nothing deleting them, they fill a
-disk within days. So the broker manages two folders under `builds.folder` (`project.json`, default `<repo>/Builds`), each with one folder per build named by its
+disk within days. So the broker manages two folders under `builds.folder` (`project.json`, default `<Unity project>/Builds`), each with one folder per build named by its
 build id, so they sort by time and match `build_status`:
 
 | Folder | Holds |

@@ -104,7 +104,7 @@ def start(executable, preset=None, arguments=(), started_by="", worktree=None, p
         for name, source in preview_spec.get("seed_files", {}).items():
             if not name or Path(name).name != name or name in {".", ".."}:
                 raise ValueError(f"Invalid preview seed filename: {name!r}")
-            fixture = broker_state.REPOSITORY / source
+            fixture = broker_state.unity_root() / source
             if not fixture.is_file():
                 raise FileNotFoundError(f"project.json preview.seed_files names {source!r} for {name!r}, "
                                         "but that file is gone; remove or replace the entry")

@@ -45,9 +45,9 @@ def read():
         state.setdefault("compile", None)
         state.setdefault("compile_files", [])
     try:
-        from live_reload_tool import Pipeline, main_worktree
+        from live_reload_tool import Pipeline, main_project
 
-        pipeline = Pipeline(main_worktree())
+        pipeline = Pipeline(main_project())
         reply = pipeline.request("/api/exec", {"command": "editor status", "parameters": {}}, timeout=8)
         result = reply.get("result") if isinstance(reply, dict) else None
         if isinstance(result, dict):
@@ -61,11 +61,11 @@ def read():
 def stop_play_mode():
     """Free the editor: end any chat's lease and stop Play mode (the editor stays open)."""
     import lease
-    from live_reload_tool import Pipeline, main_worktree
+    from live_reload_tool import Pipeline, main_project
 
     ended = lease.release(force=True)
 
-    reply = Pipeline(main_worktree()).request("/api/exec", {"command": "editor.playmode stop", "parameters": {}}, timeout=15)
+    reply = Pipeline(main_project()).request("/api/exec", {"command": "editor.playmode stop", "parameters": {}}, timeout=15)
     if not isinstance(reply, dict):
         raise RuntimeError("the editor gave no answer (it may be reloading scripts); try again in a moment")
     if not reply.get("success"):

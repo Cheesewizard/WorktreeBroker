@@ -9,8 +9,7 @@ Python 3.12 or later (3.13 tested) with `requirements.txt` (`mcp`, `psutil`, `we
 `uvx`), Unity 6, the `com.coplaydev.unity-mcp` package, the broker's Unity package, and optionally `com.unity.pipeline`
 (1.0.0; 0.10 also worked) for live reload, captures and the player tools.
 
-The Unity project must be at the root of the git repository (an `Assets` folder at the top). A project in a subfolder
-isn't supported yet, and the broker says so.
+The Unity project can be at the top of the git repository or [in a subfolder](#a-project-in-a-subfolder).
 
 - **Unity package**: add `com.philipigo.worktreebroker` to `Packages/manifest.json` (see `unity-package/README.md`).
 - **Routes** (optional): `python install.py config` writes `routes.json` from this checkout, or copy
@@ -50,7 +49,7 @@ where this folder sits, and never needs editing by hand. Run it with the Python 
 2. Add the Unity package to `Packages/manifest.json`: `"com.philipigo.worktreebroker": "file:../tools/WorktreeBroker/unity-package"`
    inside the game, or the absolute path for a standalone clone (`"file:C:/Tools/WorktreeBroker/unity-package"`). See
    `unity-package/README.md`.
-3. `python install.py config` (standalone: `python install.py config --project <your game's main checkout>`). It writes
+3. `python install.py config` (standalone: `python install.py config --project <your game's main checkout>`, or the Unity project's folder in it). It writes
    `routes.json` (the main route, pinned to the branch the game is on now) and a minimal `project.json`, and keeps files
    that already exist. Inside the game both are optional: without `routes.json` the broker works out the same main route
    by itself, and without `project.json` it runs with defaults. A standalone clone needs `routes.json`.
@@ -74,6 +73,37 @@ where this folder sits, and never needs editing by hand. Run it with the Python 
 8. Optional: add your own `verify` checks to `project.json` ([Bring your own compile check](checks-and-git.md#bring-your-own-compile-check), and
    `project.example.json`).
 
+## A project in a subfolder
+
+If `Assets` isn't at the top of the repository (`client/MyGame/Assets`, say, beside a `server` folder), `project.json` names
+the Unity project's folder:
+
+```json
+"project_path": "client/MyGame"
+```
+
+`python install.py config` finds the folder and writes this for a new install. With several Unity projects in the
+repository, pass the one to use: `--project <repository>/client/MyGame`. It never changes a `project.json` that exists, but
+prints the line to add. Reopen running chats after changing it.
+
+- **Two roots.** Git's side works on the whole repository: worktrees, `commit_paths`, `worktree_update` and drift
+  warnings, so files outside the Unity project are covered too. Unity's side works in the project's folder: the editor,
+  `Library`, builds, code swap and live reload.
+- **Paths.** The broker prints paths from the repository's top, as git does (`client/MyGame/Assets/A.cs`). `sync_publish`,
+  `sync_preview` and `ui_live_reload` also take `Assets/A.cs`. `commit_paths` needs the full path.
+- **Settings.** `code_swap.roots`, `builds.folder` and `preview.seed_files` start at the Unity project; everything in
+  `routes.json`, `integrate.extra_paths` and the folder `verify` steps run in start at the repository's top. A step can name the project with
+  `{project}`.
+- **Packages outside the project.** A package the manifest loads from elsewhere in the repository (`file:../../../shared`)
+  isn't part of `integrate` unless `integrate.extra_paths` lists it, and a change to it isn't noticed by code swap or a
+  build's `contents`.
+- `.mcp.json`, `.claude` and `.codex` go to the repository's top, so open chats there.
+- The path to the broker's Unity package in `Packages/manifest.json` is relative to that `Packages` folder: as a submodule in
+  `tools/WorktreeBroker`, `client/MyGame` needs `file:../../../tools/WorktreeBroker/unity-package`.
+
+Why a setting, and not a search at every start: the editor, hooks and dashboard all need the same answer quickly, and a
+repository can hold several projects.
+
 ## Project configuration
 
 The broker knows nothing about any particular game. Two files next to `broker.py` describe the project, and a feature
@@ -89,6 +119,7 @@ editor is the one every chat shares.
 | Key | Used by | Meaning |
 | --- | --- | --- |
 | `name` | dashboard, tool texts, hooks | What the project is called (default: the repository's folder name). Token usage counts transcripts whose folder or cwd contains the repository's folder name. |
+| `project_path` (optional) | everything that touches Unity's files | The Unity project's folder inside the repository, for example `client/MyGame`. Leave it out when `Assets` is at the top. See [A project in a subfolder](#a-project-in-a-subfolder). |
 | `mcp_server` | `install_worktree_defaults.py`, `block_direct_unity.py` | The broker's MCP server name as registered in `.mcp.json` / `.codex/config.toml` (default `unity_broker`). Tools appear as `mcp__<name>__<tool>`. |
 | `editor.capture` (optional) | `ui_live_reload`, `ui_capture` | C# run in the editor (`script eval`) to save a PNG of the running game at `{path}`, `{width}` x `{height}`. Optionally also writes `layout/<capture>.json` beside it for the element and region views. Default: the package's `BrokerCapture.ForBroker`. Override only if the game isn't a single `UIDocument` over `Camera.main`. |
 | `editor.style_apply`, `editor.style_revert` (optional) | `ui_live_reload` `styles`, `ui_revert` | C# that swaps the stylesheet at `{asset}` for the saved text in `{file}` in memory, and puts every swapped sheet back. Defaults: the package's `LiveStyles.Apply` and `LiveStyles.RevertAll`. Override only to use your own style code. |
@@ -96,7 +127,7 @@ editor is the one every chat shares.
 | `preview` (optional) | `preview_start` | `executable`: the preview player's file name, for example `MyGamePreview.exe`; without it there are no previews. `preset`, `arguments`, `env` and `seed_files`: how it is launched. See [Parallel UI previews](players.md#parallel-ui-previews). |
 | `code_swap` (optional) | `player_start` without `executable`, `preview_start`, and which builds are turned down | `roots`: the folders whose assembly definitions are the project's own code. `editors`: Unity's install folder, if it isn't the usual one. Without this section code swap is off. See [Code swap](code-swap.md#settings). |
 | `lease_idle_minutes` | editor lease | Minutes without an editor call (and none running) after which a lease lapses. Default 5. |
-| `builds` (optional) | `build_player`, `preview_start`, housekeeping | `folder`: where managed builds go (absolute, or relative to the repository; default `Builds`). `keep`: the per-session limit across `Previews/` and `Players/`, including `KEEP` builds (default 5). `min_free_gb`: refuse a build while its drive has less free than this (default 10, `0` = no check). See [Where builds go](builds.md#where-builds-go). |
+| `builds` (optional) | `build_player`, `preview_start`, housekeeping | `folder`: where managed builds go (absolute, or relative to the Unity project; default `Builds`). `keep`: the per-session limit across `Previews/` and `Players/`, including `KEEP` builds (default 5). `min_free_gb`: refuse a build while its drive has less free than this (default 10, `0` = no check). See [Where builds go](builds.md#where-builds-go). |
 | `commit.staged_deletion` (optional) | `commit_paths`, `commit.py` | What a commit does with a file you name that is staged as deleted but still on disk: `"keep"` (default) commits it as it is on disk and says so, `"refuse"` commits nothing until you confirm the removal with `--untrack`. See [Commits that can't race](checks-and-git.md#commits-that-cant-race-commit_paths-commitpy). |
 | `integrate.extra_paths` | `integrate` | Folders beyond `Assets`, `Packages` and `ProjectSettings` that an integrate tree needs, for example a compile-check script and test projects. |
 | `verify.checks` | `verify` | Named checks, each a list of `steps` (`command`, optional `env`, `requires`, `filter_args`), an optional `parser` (`unity-compile-check`, `dotnet-test` or `lines`), `runs_first` (checks reported before it) and `"slot": false` for fast checks that skip the machine-wide queue. `verify.default` names the default check. |
@@ -104,7 +135,7 @@ editor is the one every chat shares.
 | `process_names.players` | dashboard performance page | Executable names counted as players of this project. |
 
 Templates fill `{name}` slots by plain text replacement, so C# braces in snippets need no escaping. Command slots:
-`{main}` the main checkout, `{worktree}` the worktree being checked, `{work}` its `.runs/verify/...` folder,
+`{main}` the main checkout, `{worktree}` the worktree being checked, `{main_project}` and `{project}` the Unity project's folder in each, `{work}` its `.runs/verify/...` folder,
 `{filter}` the test filter, `{broker}` this folder.
 
 **Editor side.** The scripts that run inside Unity ship in `unity-package/` (`com.philipigo.worktreebroker`; see its

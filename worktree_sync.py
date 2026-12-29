@@ -8,11 +8,12 @@ import tempfile
 import time
 from uuid import uuid4
 
+import broker_state
 from broker_state import HERE, read_json, write_json
 
 
 SYNC = HERE / ".sync"
-ROOTS = {"Assets", "Packages", "ProjectSettings"}
+ROOTS = set(broker_state.UNITY_FOLDERS)
 ID = re.compile(r"[0-9a-f]{32}\Z")
 OBJECT_ID = re.compile(r"[0-9a-f]{40,64}\Z")
 
@@ -39,14 +40,17 @@ def repository(root):
 
 
 def unity_path(value):
+    """A file or folder of the Unity project, as a path from the checkout's top (it may be given from either root)."""
     if not isinstance(value, str) or "\\" in value or ":" in value or "\0" in value:
         raise ValueError("Use project-relative paths with forward slashes")
     path = PurePosixPath(value)
-    if path.is_absolute() or not path.parts or path.parts[0] not in ROOTS or (
+    named = broker_state.checkout_path(value)
+    inside = PurePosixPath(broker_state.in_project(named))
+    if path.is_absolute() or not inside.parts or inside.parts[0] not in ROOTS or (
         ".." in path.parts or path.as_posix() != value
     ):
         raise ValueError(f"Path is outside the allowed Unity project folders: {value}")
-    return path
+    return PurePosixPath(named)
 
 
 def record_path(folder, identity):
@@ -176,6 +180,6 @@ def preview(root, snapshot_id, paths):
 def runtime_route(path):
     for item in (SYNC / "runtimes").glob("*/manifest.json"):
         value = read_json(item)
-        if Path(value["worktree"]).resolve() == path and (path / "Assets").is_dir():
+        if Path(value["worktree"]).resolve() == path and (broker_state.unity_root(path) / "Assets").is_dir():
             return value
     return None

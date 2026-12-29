@@ -16,6 +16,7 @@ import subprocess
 import time
 from pathlib import Path
 
+import broker_state
 from broker_state import EDITOR_FILES, HERE
 
 STATUS = EDITOR_FILES / "compile-status.json"
@@ -250,7 +251,9 @@ def broken_files(root, status=None):
         return []
     by_file = {}
     for error in status.get("errors", []):
-        by_file.setdefault(error.get("file") or "(no file)", []).append(error)
+        file = error.get("file")  # Unity names it from the project's folder; git and the edit log from the checkout's top
+        by_file.setdefault((file if Path(file).is_absolute() else broker_state.in_checkout(file)) if file else "(no file)",
+                           []).append(error)
     files = [f for f in by_file if f != "(no file)"]
     dirty = _uncommitted(root, files) if files else set()
     edits = _last_edits(root)

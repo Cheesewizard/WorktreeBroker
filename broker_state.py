@@ -3,7 +3,7 @@
 import json
 import os
 from hashlib import sha256
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
 import time
 from uuid import uuid4
@@ -127,10 +127,65 @@ PROJECT_NAME = PROJECT.get("name") or REPOSITORY.name
 MCP_SERVER = PROJECT.get("mcp_server") or "unity_broker"
 # The direct Unity MCP server the broker replaces (blocked by block_direct_unity.py, switched off for Codex).
 DIRECT_UNITY_MCP = PROJECT.get("unity_mcp", {}).get("direct_server") or "unityMCP"
+UNITY_FOLDERS = ("Assets", "Packages", "ProjectSettings")
+
+
+def _project_path(value, repository):
+    """project.json's `project_path` as git spells it: the Unity project's folder inside the checkout, "" for the top."""
+    if value in (None, "", ".", "./"):
+        return ""
+    problem = (f"project.json's project_path is {value!r}. It must be the Unity project's folder inside the repository, "
+               "relative to its top, for example \"client/MyGame\" (leave it out when Assets is at the top).")
+    if not isinstance(value, str):
+        raise RuntimeError(problem)
+    path = PurePosixPath(value.replace("\\", "/"))
+    if path.is_absolute() or ":" in value or ".." in path.parts:
+        raise RuntimeError(problem)
+    try:  # git pathspecs are case-sensitive: use the folder's own spelling, not the one that was typed
+        return (repository / path).resolve(strict=True).relative_to(repository).as_posix()
+    except FileNotFoundError:
+        return path.as_posix()  # load_route says which folder is missing
+    except ValueError:
+        raise RuntimeError(problem) from None  # a link that leads out of the repository
+
+
+# Two roots (docs/configuration.md, "A project in a subfolder"). The checkout (REPOSITORY, or a worktree's top folder) is
+# git's: commits, merges, drift, edits and every path the broker prints. The Unity project (unity_root) is where Assets,
+# Library and the editor live. They are the same folder unless project_path is set.
+PROJECT_PATH = _project_path(PROJECT.get("project_path"), REPOSITORY)
+
+
+def unity_root(checkout=None):
+    """The Unity project's folder inside a checkout (default: the main one)."""
+    return Path(checkout or REPOSITORY) / PROJECT_PATH
+
+
+def in_checkout(relative):
+    """A path inside the Unity project (Assets/A.cs) as git names it (client/MyGame/Assets/A.cs)."""
+    return f"{PROJECT_PATH}/{relative}" if PROJECT_PATH else relative
+
+
+def in_project(relative):
+    """The reverse of in_checkout; a path outside the Unity project comes back unchanged."""
+    prefix = PROJECT_PATH + "/"
+    return relative[len(prefix):] if PROJECT_PATH and relative.casefold().startswith(prefix.casefold()) else relative
+
+
+def checkout_path(relative):
+    """A Unity file named either way, from the checkout's top or from the Unity project, as a path from the checkout's
+    top. Chats see both: git prints the first, Unity's console and the editor tools the second."""
+    if not PROJECT_PATH:
+        return relative
+    inside = in_project(relative)
+    if inside != relative and inside.split("/")[0] in UNITY_FOLDERS:
+        return PROJECT_PATH + "/" + inside
+    return in_checkout(relative) if relative.split("/")[0] in UNITY_FOLDERS else relative
+
+
 # The folder the editor package (unity-package/) and the broker exchange files through: compile-status.json and
 # editor-guard.jsonl from the editor, editor-last-activity from the broker. Under Library, so never committed, and found
 # from the main checkout, so the broker folder can live anywhere.
-EDITOR_FILES = REPOSITORY / "Library" / "WorktreeBroker"
+EDITOR_FILES = unity_root() / "Library" / "WorktreeBroker"
 
 
 def fill(template, **values):
@@ -255,7 +310,7 @@ def snapshot(rows=None):
     for item in (HERE / ".sync" / "runtimes").glob("*/manifest.json"):
         runtime = read_json(item)
         path = Path(runtime["worktree"]).resolve()
-        if (path / "Assets").is_dir():
+        if (unity_root(path) / "Assets").is_dir():
             known[path] = {
                 "path": str(path), "name": path.name, "branch": "Disposable preview",
                 "windows": [], "sessions": [], "servers": [],
@@ -271,6 +326,7 @@ def snapshot(rows=None):
         if row is not None:
             row["sessions"].append(session)
 
+    by_project = {unity_root(path).resolve(): row for path, row in known.items()}
     windows = visible_windows()
     # Only read command lines of Unity processes: reading them for every process (often ~1,000) takes many seconds
     # and starves the dashboard's UI thread.
@@ -290,7 +346,7 @@ def snapshot(rows=None):
         project = argument(args, "-projectPath")
         if not project or "-batchmode" in args or "-assetImportWorker" in args:
             continue
-        row = known.get(Path(project).resolve())
+        row = by_project.get(Path(project).resolve())
         if row is not None and process.pid in windows:
             row["windows"].append(dict(
                 windows[process.pid], kind="Editor", started_at=process.info["create_time"],

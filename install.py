@@ -4,7 +4,8 @@ Each command writes its configs from the Python running it (`sys.executable`) an
 work for whoever runs it and nobody types a path by hand. Nothing existing is overwritten except the broker's own entries, which are replaced in place.
 
     python install.py config         routes.json and project.json, if missing, worked out from this checkout
-                                     (a standalone clone: add --project <the game's main checkout>)
+                                     (a standalone clone: add --project <the game's main checkout, or
+                                     the Unity project's folder in it>)
     python install.py claude         the main checkout's .mcp.json (broker server), .claude/settings.json
                                      (the hook that blocks direct Unity MCP) and the worktree-broker skill in
                                      .claude/skills/ (replaced in place: it is the broker's own file)
@@ -59,49 +60,87 @@ def _quote(path):
     return f"\"{Path(path).as_posix()}\""
 
 
+def _find_project(checkout):
+    """Where the Unity project is inside a checkout: "" for its top, a folder like client/MyGame, or None when there is
+    none. Several projects in one repository: the user has to say which."""
+    import subprocess
+
+    if (checkout / "Assets").is_dir():
+        return ""
+    try:
+        listed = subprocess.check_output(["git", "-C", str(checkout), "ls-files", "-z", "--", "*ProjectVersion.txt"],
+                                         text=True, encoding="utf-8", timeout=30, stdin=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = sorted({name.removesuffix("/ProjectSettings/ProjectVersion.txt") for name in listed.split("\0")
+                    if name.endswith("/ProjectSettings/ProjectVersion.txt")})
+    found = [name for name in found if (checkout / name / "Assets").is_dir()]
+    if len(found) > 1:
+        sys.exit(f"{checkout} has several Unity projects: {', '.join(found)}. Rerun with --project <the folder of the one "
+                 "to use>; nothing was written.")
+    return found[0] if found else None
+
+
 def _route_for(project):
-    """The main route for a game's checkout given by path (a standalone broker can't work it out from where it sits)."""
+    """(main route, project_path) for a game given by path: its checkout's top folder, or the Unity project's folder in
+    it (a standalone broker can't work it out from where it sits)."""
     import subprocess
 
     def git(*args):
         return subprocess.check_output(["git", "-C", str(project), *args], text=True, timeout=10,
                                        stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL).strip()
     try:
+        top = Path(git("rev-parse", "--path-format=absolute", "--show-toplevel")).resolve()
         main = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir")).resolve().parent
         branch = git("-C", str(main), "symbolic-ref", "-q", "--short", "HEAD")
     except (OSError, subprocess.SubprocessError):
         sys.exit(f"{project} is not a git checkout on a branch; nothing was written.")
-    if not (main / "Assets").is_dir():
-        sys.exit(f"{main} has no Assets folder, so it isn't a Unity project's checkout; nothing was written.")
-    return {"name": "main", "kind": "editor", "worktree": main.as_posix(), "development_branch": branch}
+    if project != top and (project / "Assets").is_dir():
+        folder = project.relative_to(top).as_posix()
+        if not (main / folder / "Assets").is_dir():
+            folder = None
+    else:
+        folder = _find_project(main)
+    if folder is None:
+        sys.exit(f"{main} has no Unity project (a folder with Assets in it); nothing was written.")
+    return {"name": "main", "kind": "editor", "worktree": main.as_posix(), "development_branch": branch}, folder
 
 
 def config(project=None):
-    routes = HERE / "routes.json"
+    routes, folder = HERE / "routes.json", ""
     if routes.exists():
         print(f"Kept {routes}")
         main = None
     else:
         if project:
-            main = _route_for(Path(project).resolve())
+            main, folder = _route_for(Path(project).resolve())
         else:
             import broker_state
 
             main = {key: value for key, value in broker_state.default_routes()[0].items() if key != "default"}
+            folder = _find_project(Path(main["worktree"])) or ""
         _write(routes, [main])
         print(f"  main checkout {main['worktree']}, development branch {main['development_branch']}")
     project_file = HERE / "project.json"
     if project_file.exists():
         print(f"Kept {project_file}")
+        if folder and _read(project_file).get("project_path") != folder:
+            print(f"  the Unity project is in {folder}: add \"project_path\": {json.dumps(folder)} to it")
     else:
         if main is None:
             import broker_state
 
             name = broker_state.REPOSITORY.name
+            folder = _find_project(broker_state.REPOSITORY) or ""
         else:
             name = Path(main["worktree"]).name
-        _write(project_file, {"name": name, "mcp_server": "unity_broker",
+        _write(project_file, {"name": name, **({"project_path": folder} if folder else {}), "mcp_server": "unity_broker",
                               "unity_mcp": {"server": "mcpforunityserver==10.3.0", "direct_server": "unityMCP"}})
+        if "broker_state" in sys.modules:  # it read the settings before they were written; `all` goes on with them
+            import importlib
+
+            importlib.reload(sys.modules["broker_state"])
         print("  add verify checks, a player and editor hooks later; see project.example.json")
 
 
@@ -204,7 +243,7 @@ def codex():
 
     for row in broker_state.worktrees():
         root = Path(row["path"])
-        if not (root / "Assets").is_dir():
+        if not (broker_state.unity_root(root) / "Assets").is_dir():
             continue
         target = root / ".codex" / "config.toml"
         if target.exists():
@@ -225,7 +264,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("command", choices=("config", "claude", "claude-hooks", "codex", "all"))
     parser.add_argument("--write", action="store_true", help="claude-hooks: merge into ~/.claude/settings.json")
-    parser.add_argument("--project", help="config: the game's main checkout (needed when this broker is its own clone)")
+    parser.add_argument("--project", help="config: the game's main checkout, or the Unity project's folder in it (needed when this broker is its own clone)")
     args = parser.parse_args()
     _remember_python()
     if args.command in ("config", "all"):

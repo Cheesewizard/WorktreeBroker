@@ -21,6 +21,7 @@ import time
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
+import broker_state
 from broker_state import HERE, read_json, write_json
 import worktree_sync as sync
 
@@ -28,11 +29,6 @@ INTEGRATE_DIR = HERE / ".runs" / "integrate"
 REF_PREFIX = "refs/worktree-broker/integrations/"
 ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{4}\Z")
 KEEP = 5
-# What a worktree contributes: the Unity folders, plus any project folders its verify checks need (project.json
-# "integrate": {"extra_paths": [...]}, e.g. a compile-check script and plain C# test projects).
-from broker_state import PROJECT  # noqa: E402
-
-CAPTURE_PATHS = ["Assets", "Packages", "ProjectSettings", *PROJECT.get("integrate", {}).get("extra_paths", [])]
 EXTRACT_SUFFIXES = {".cs", ".asmdef", ".asmref", ".uss", ".uxml", ".json", ".txt", ".csproj", ".props", ".targets", ".rsp", ".py", ".md"}
 IDENTITY = {"GIT_AUTHOR_NAME": "worktree-broker", "GIT_AUTHOR_EMAIL": "broker@localhost",
             "GIT_COMMITTER_NAME": "worktree-broker", "GIT_COMMITTER_EMAIL": "broker@localhost"}
@@ -48,6 +44,13 @@ def integration_tree(identity, runs=None):
     return tree
 
 
+def capture_paths():
+    """What a worktree contributes, from the checkout's top: the Unity folders, plus any folders its verify checks need
+    (project.json "integrate": {"extra_paths": [...]}, e.g. a compile-check script and plain C# test projects)."""
+    return [*(broker_state.in_checkout(folder) for folder in broker_state.UNITY_FOLDERS),
+            *broker_state.PROJECT.get("integrate", {}).get("extra_paths", [])]
+
+
 def _git(repo, *args, env=None, accepted=(0,), data=None):
     return sync.invoke(repo, *args, env=env, accepted=accepted, data=data)
 
@@ -61,8 +64,6 @@ def _same(a, b):
 
 
 def default_main_and_base():
-    import broker_state
-
     route = broker_state.main_route()
     return Path(route["worktree"]).resolve(), route["development_branch"]
 
@@ -102,7 +103,7 @@ def snapshot_commit(repo, worktree, include_uncommitted):
     head = _text(worktree, "rev-parse", "HEAD")
     tree = _text(worktree, "rev-parse", f"{head}^{{tree}}")
     if include_uncommitted:
-        paths = [path for path in CAPTURE_PATHS
+        paths = [path for path in capture_paths()
                  if (worktree / path).exists() or _git(worktree, "ls-tree", "--name-only", head, "--", path).stdout.strip()]
         if paths:
             with tempfile.TemporaryDirectory(prefix="worktree-broker-integrate-") as folder:
@@ -132,7 +133,7 @@ def _merge(repo, current, other):
 
 
 def _extract(repo, commit, destination, main):
-    present = [path for path in CAPTURE_PATHS if _git(repo, "ls-tree", "--name-only", commit, "--", path).stdout.strip()]
+    present = [path for path in capture_paths() if _git(repo, "ls-tree", "--name-only", commit, "--", path).stdout.strip()]
     if not present:
         return
     destination.mkdir(parents=True, exist_ok=True)
@@ -156,7 +157,7 @@ def _extract(repo, commit, destination, main):
     if process.wait() != 0:
         raise RuntimeError("git archive failed: " + process.stderr.read().decode("utf-8", errors="replace").strip())
     # Submodules (Stat Conductor) are not in the archive: borrow the main checkout's files (read only).
-    listing = _git(repo, "ls-tree", "-r", "-z", commit, "--", "Packages").stdout.decode("utf-8", errors="replace")
+    listing = _git(repo, "ls-tree", "-r", "-z", commit, "--", broker_state.in_checkout("Packages")).stdout.decode("utf-8", errors="replace")
     for row in listing.split("\0"):
         if row.startswith("160000 commit "):
             path = row.split("\t", 1)[1]
@@ -164,8 +165,8 @@ def _extract(repo, commit, destination, main):
             if source.is_dir() and not link.exists():
                 shutil.copytree(source, link, ignore=shutil.ignore_patterns(".git", "Tests", "Tests~", "Samples~", "Documentation~"))
     # The compile check borrows Library/ScriptAssemblies from the checkout it runs in; the tree has none, so link main's.
-    library = Path(main) / "Library" / "ScriptAssemblies"
-    link = root / "Library" / "ScriptAssemblies"
+    library = broker_state.unity_root(main) / "Library" / "ScriptAssemblies"
+    link = broker_state.unity_root(root) / "Library" / "ScriptAssemblies"
     if library.is_dir() and not link.exists():
         link.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(library)], capture_output=True,
@@ -177,12 +178,14 @@ def _remove_tree(folder):
         os.chmod(path, stat.S_IWRITE)
         function(path)
 
-    link = folder / "tree" / "Library" / "ScriptAssemblies"
-    if os.path.isjunction(link):
-        os.rmdir(link)  # remove the junction itself, never its target
-    if os.path.isjunction(link) or os.path.islink(link):
-        # Never delete a tree that still links into the main checkout's Library: rmtree must not reach main's files.
-        raise OSError(f"{link} still links to the main checkout; not deleting {folder}")
+    # Both places: a tree made before project_path was set has its link at the top.
+    for project in {folder / "tree", broker_state.unity_root(folder / "tree")}:
+        link = project / "Library" / "ScriptAssemblies"
+        if os.path.isjunction(link):
+            os.rmdir(link)  # remove the junction itself, never its target
+        if os.path.isjunction(link) or os.path.islink(link):
+            # Never delete a tree that still links into the main checkout's Library: rmtree must not reach main's files.
+            raise OSError(f"{link} still links to the main checkout; not deleting {folder}")
     shutil.rmtree(folder, onexc=unlock)
 
 

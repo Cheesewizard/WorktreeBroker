@@ -61,6 +61,11 @@ def _repository():
     return Path(broker_state.REPOSITORY).resolve()
 
 
+def _project(checkout=None):
+    """The Unity project's folder in a checkout: where Library, ProjectSettings and the compiler's paths start."""
+    return broker_state.unity_root(checkout or _repository())
+
+
 def _swappable(record):
     output = Path(record.get("output") or "")
     return bool(record.get("ok") and record.get("development") and output.is_file()
@@ -98,7 +103,7 @@ def _started(record):
 
 def _response_files():
     """{assembly: rsp path} of the last development player's compile."""
-    artifacts = _repository() / "Library" / "Bee" / "artifacts"
+    artifacts = _project() / "Library" / "Bee" / "artifacts"
     folders = [path for path in artifacts.glob("*PDevDbg.dag") if path.is_dir()]
     if not folders:
         return {}
@@ -106,8 +111,8 @@ def _response_files():
     return {path.name[:-4]: path for path in folder.glob("*.rsp") if not path.name.endswith(".mvfrm.rsp")}
 
 
-def _assemblies(root, responses):
-    """{assembly: (asmdef, [sources])} for the project's own assemblies that the player has. A source belongs to the
+def _assemblies(project, responses):
+    """{assembly: (asmdef, [sources])} for the Unity project's own assemblies that the player has. A source belongs to the
     nearest assembly definition above it, as in Unity."""
     found = {}
 
@@ -133,25 +138,27 @@ def _assemblies(root, responses):
                 found[owner][1].append(Path(entry.path))
 
     for folder in _roots():
-        walk(root / folder, None)
+        walk(project / folder, None)
     return {name: pair for name, pair in found.items() if name in responses and pair[1]}, set(found)
 
 
 def changes(record, root=None):
-    """What differs between the base build and the files on disk: {"code": [...], "other": [...]}, newest first."""
+    """What differs between the base build and the files on disk: {"code": [...], "other": [...]}, newest first, as paths
+    from the checkout's top. `root` is a checkout."""
     root = Path(root or _repository())
     main = _repository()
     started = _started(record)
     from shell_edits import is_tool_churn
 
+    watched = [broker_state.in_checkout(folder) for folder in WATCHED]
     commit = build_stamp._commit_at(main, started)
-    status, _ = build_stamp._git(root, "status", "--porcelain", "-uall", "-z", "--no-renames", "--", *WATCHED)
+    status, _ = build_stamp._git(root, "status", "--porcelain", "-uall", "-z", "--no-renames", "--", *watched)
     names = {entry[3:] for entry in status.split("\0") if len(entry) > 3}
     if commit:
-        committed, _ = build_stamp._git(root, "diff", "--name-only", "-z", "--no-renames", commit, "HEAD", "--", *WATCHED)
+        committed, _ = build_stamp._git(root, "diff", "--name-only", "-z", "--no-renames", commit, "HEAD", "--", *watched)
         names |= {name for name in committed.split("\0") if name}
     responses = _response_files()
-    assemblies, known = _assemblies(root, responses)
+    assemblies, known = _assemblies(_project(root), responses)
     folders = sorted(((path.parent, name) for name, (path, _) in assemblies.items()), key=lambda pair: -len(str(pair[0])))
     code, other = [], []
     for name in names:
@@ -164,10 +171,10 @@ def changes(record, root=None):
         if name.endswith(".cs"):
             if any(path.is_relative_to(folder) for folder, _ in folders):
                 code.append((modified or 0, name))
-            elif not any(name.startswith(folder.rstrip("/") + "/") for folder in _roots()):
+            elif not any(broker_state.in_project(name).startswith(folder.rstrip("/") + "/") for folder in _roots()):
                 other.append((modified or 0, name))
             continue  # else an assembly that is not in the player: editor code, tests
-        parts = {part.lower() for part in Path(name).parts}
+        parts = {part.lower() for part in Path(broker_state.in_project(name)).parts}
         if "editor" in parts or "tests" in parts:
             continue
         other.append((modified or 0, name))
@@ -176,7 +183,7 @@ def changes(record, root=None):
 
 def _compiler():
     version = None
-    for line in (_repository() / "ProjectSettings" / "ProjectVersion.txt").read_text(encoding="utf-8").splitlines():
+    for line in (_project() / "ProjectSettings" / "ProjectVersion.txt").read_text(encoding="utf-8").splitlines():
         if line.startswith("m_EditorVersion:"):
             version = line.split(":", 1)[1].strip()
     editors = Path(_settings().get("editors") or Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Unity" / "Hub" / "Editor")
@@ -217,20 +224,20 @@ def _listed(response):
     return [line.replace("\\", "/").casefold() for line in lines if line.endswith(".cs") and not line.startswith(("-", "/"))]
 
 
-def _in_order(response, sources, root):
+def _in_order(response, sources, project):
     """The sources in Unity's own order, new files last. The order is part of the result: the serialized fields of a class
     split over several files are laid out in it, and in another order the player crashes reading its first scene."""
     place = {name: at for at, name in enumerate(_listed(response))}
-    return sorted(sources, key=lambda path: (place.get(name := path.relative_to(root).as_posix().casefold(), len(place)), name))
+    return sorted(sources, key=lambda path: (place.get(name := path.relative_to(project).as_posix().casefold(), len(place)), name))
 
 
-def _needs(name, response, sources, started, root):
+def _needs(name, response, sources, started, project):
     """Whether an assembly's sources differ from what the build was made of."""
     listed = set(_listed(response))
-    now = {path.relative_to(root).as_posix().casefold() for path in sources}
+    now = {path.relative_to(project).as_posix().casefold() for path in sources}
     if listed != now:
         return True
-    return root != _repository() or any(path.stat().st_mtime >= started for path in sources)
+    return project != _project() or any(path.stat().st_mtime >= started for path in sources)
 
 
 def _compile(record, exe, root):
@@ -238,7 +245,8 @@ def _compile(record, exe, root):
     responses = _response_files()
     if not responses:
         raise CannotSwap("Unity's compiler commands for a development player are gone (Library/Bee). One build brings them back.")
-    assemblies, _ = _assemblies(root, responses)
+    main, project = _project(), _project(root)  # Unity's command files name everything from here
+    assemblies, _ = _assemblies(project, responses)
     started = _started(record)
     stale = [path.relative_to(root).as_posix() for path, _ in assemblies.values() if path.stat().st_mtime >= started]
     if stale and root == _repository():
@@ -246,7 +254,6 @@ def _compile(record, exe, root):
         stale = [name for name in stale if name in committed]
         if stale:
             raise CannotSwap(f"Assembly definitions changed since the build: {', '.join(stale)}")
-    main = _repository()
     dotnet, csc = _compiler()
     parsed = {name: _parse(responses[name]) for name in assemblies}
     uses = {name: {Path(reference).name[:-8] for reference in parsed[name][1] if reference.endswith(".ref.dll")} & set(assemblies)
@@ -262,9 +269,9 @@ def _compile(record, exe, root):
 
     def one(name):
         options, references = parsed[name]
-        sources = _in_order(responses[name], assemblies[name][1], root)
+        sources = _in_order(responses[name], assemblies[name][1], project)
         fresh = [used for used in uses[name] if used in faces]
-        if not fresh and not _needs(name, responses[name], sources, started, root):
+        if not fresh and not _needs(name, responses[name], sources, started, project):
             return None
         lines = []
         for option in options:
@@ -277,7 +284,7 @@ def _compile(record, exe, root):
             used = Path(reference).name[:-8] if reference.endswith(".ref.dll") else None
             path = faces[used] if used in faces else Path(reference) if Path(reference).is_absolute() else main / reference
             lines.append(f'-r:"{Path(path).as_posix()}"')
-        key = _digest(*lines, *(part for path in sources for part in (path.relative_to(root).as_posix(), path.read_bytes())),
+        key = _digest(*lines, *(part for path in sources for part in (path.relative_to(project).as_posix(), path.read_bytes())),
                       *(Path(faces[used]).read_bytes() for used in fresh))[:24]
         folder = CACHE / "compiled" / f"{name}-{key}"
         face = folder / f"{name}.ref.dll"

@@ -9,7 +9,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import psutil
-from broker_state import PROJECT
+from broker_state import PROJECT, unity_root
 from gpu_adapters import enumerate_adapters
 
 
@@ -501,7 +501,7 @@ def sample(rows):
             add(row["name"], window["kind"], pid)
 
     # Every other Unity editor or project player: extra editors are the RAM problem this tab exists to show.
-    known = {str(row["path"]).replace("\\", "/").casefold(): row["name"] for row in rows}
+    known = {str(unity_root(row["path"])).replace("\\", "/").casefold(): row["name"] for row in rows}
     for pid, info in sorted(table.items(), key=lambda item: -item[1].get("commit", item[1]["ws"])):
         lowered = info["name"].lower()
         if pid in claimed or (lowered not in UNITY_NAMES and lowered not in PLAYER_NAMES):

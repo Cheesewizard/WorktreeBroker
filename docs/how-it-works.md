@@ -104,7 +104,6 @@ Start any session by calling `worktree_capabilities`: it says which route you're
   (which runs outside the editor), sync snapshots and the integrate preview. Everything else reaches it the normal way:
   merged into the main checkout's development branch. A worktree chat has no general editor control; only the main
   checkout's chat gets the full Unity MCP tool set.
-- **A Unity project in a subfolder of the repository.** `Assets` has to be at the repository root.
 
 ## Known limitations
 
@@ -113,8 +112,7 @@ Start any session by calling `worktree_capabilities`: it says which route you're
   done yet.
 - Windows only: file locks use `msvcrt`, the process table uses `NtQuerySystemInformation`, hung children are ended with
   `taskkill`, and the dashboard uses Win32 window APIs and pywin32 counters. A port needs a replacement for each.
-- The Unity project must be at the repository root (`Assets` at the top). A project in a subfolder is refused with a
-  message.
+- One broker folder serves one Unity project, so in a repository with several it works with the one you choose.
 - Live reload covers stylesheets that already exist in the main project and bodies of `[MethodReload]` methods already
   compiled into the main editor. Everything else a worktree changes reaches the main editor only once it is merged into
   the main checkout.
