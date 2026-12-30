@@ -76,18 +76,73 @@ def test_sources_keep_unitys_order_and_new_files_come_last(game):
     assert [path.name for path in order] == ["Zeta.cs", "Alpha.cs", "Aardvark.cs"]
 
 
-def test_a_swap_is_a_copy_and_leaves_the_build_alone(game, monkeypatch, tmp_path):
+@pytest.fixture
+def swap(game, monkeypatch, tmp_path):
+    """prepare() with one recompiled assembly, "new", instead of Unity's compiler."""
     root, write, record = game
+    write("Builds/Players/20260101-000000-abcdef/Game_Data/resources.assets", "art")
     made = tmp_path / "made"
     made.mkdir()
     (made / "Game.Core.dll").write_text("new")
     monkeypatch.setattr(code_swap, "_compile", lambda *_: {"Game.Core": made})
     monkeypatch.setattr(code_swap, "CACHE", tmp_path / "cache")
     monkeypatch.setattr(builds, "_busy_folders", lambda: set())
-    exe = Path(code_swap.prepare()["executable"])
+    return Path(record["output"])
+
+
+def _check_swap(exe, base):
     assert (exe.parent / "Game_Data/Managed/Game.Core.dll").read_text() == "new"
-    assert (Path(record["output"]).parent / "Game_Data/Managed/Game.Core.dll").read_text() == "old"
-    assert os.path.samefile(exe, record["output"])
+    assert (base.parent / "Game_Data/Managed/Game.Core.dll").read_text() == "old"
+    for name in ("Game.exe", "Game_Data/resources.assets"):
+        assert os.path.samefile(exe.parent / name, base.parent / name)
+    assert [path.name for path in code_swap.folder().iterdir()] == [exe.parent.name]
+
+
+def test_a_swap_is_a_copy_and_leaves_the_build_alone(swap):
+    _check_swap(Path(code_swap.prepare()["executable"]), swap)
+
+
+def test_a_file_held_open_in_the_new_folder_does_not_stop_a_swap(swap, monkeypatch):
+    """A virus scanner or indexer opens the files as they appear, and Windows renames no folder with an open file in it."""
+    link, held = code_swap._link, [(swap.parent / "Game_Data/resources.assets").open("rb")]  # as a player of the build does
+
+    def link_and_hold(base, target, *args):
+        link(base, target, *args)
+        held.append((target / "Game_Data/resources.assets").open("rb"))
+
+    monkeypatch.setattr(code_swap, "_link", link_and_hold)
+    try:
+        _check_swap(Path(code_swap.prepare()["executable"]), swap)
+        assert len(held) == 2
+    finally:
+        for file in held:
+            file.close()
+
+
+def test_a_half_made_swap_is_made_again(swap, monkeypatch):
+    copy = code_swap.shutil.copyfile
+    monkeypatch.setattr(code_swap.shutil, "copyfile", lambda *_: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(OSError, match="disk full"):
+        code_swap.prepare()
+    monkeypatch.setattr(code_swap.shutil, "copyfile", copy)
+    left, = code_swap.folder().iterdir()
+    assert not (left / "Game.exe").exists()  # never taken for a finished one
+    (left / "Game_Data/Managed/Game.Core.dll").write_text("ne")
+    with (left / "Game_Data/resources.assets").open("rb"):  # can't be cleared away
+        exe = Path(code_swap.prepare()["executable"])
+    assert exe.parent == left
+    _check_swap(exe, swap)
+
+
+def test_leftovers_of_failed_swaps_go_and_do_not_count_as_kept(swap):
+    folder = code_swap.folder()
+    for name, file in ((".making-20260101-000000-abcdef-1", "Game.exe"), ("20260101-000000-abcdef-2", "UnityPlayer.dll"),
+                       ("20260101-000000-abcdef-3", "Game.exe")):
+        (folder / name / "Game_Data").mkdir(parents=True)
+        (folder / name / file).write_text("x")
+    os.utime(folder / "20260101-000000-abcdef-3", (NOW - 100, NOW - 100))
+    exe = Path(code_swap.prepare()["executable"])
+    assert {path.name for path in folder.iterdir()} == {exe.parent.name, "20260101-000000-abcdef-3"}
 
 
 def test_only_code_only_development_builds_are_turned_down(game):

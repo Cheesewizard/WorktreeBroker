@@ -37,6 +37,11 @@ compiler. Only assemblies whose sources changed are compiled, and those using on
 then copied with hard links into `Builds/Swaps`, which takes no time or space, and the new DLLs are put in the copy. The
 build itself is never touched. Two swaps are kept; one holds the disk space of its build if that has been cleaned up.
 
+The copy is made in its final folder and the executable is put in last, so a folder without one is an unfinished swap: it
+is made again when it is needed, or deleted by the next new swap. Renaming a finished copy into place would be simpler,
+but Windows refuses that while any program, such as a virus scanner, has something in the folder open. Players running
+from the same build don't get in the way.
+
 Measured on a project of ten assemblies and a 4.9 GB build: 1 s when nothing changed, 25 to 28 s for every assembly.
 
 ## Settings

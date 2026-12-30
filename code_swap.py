@@ -319,32 +319,57 @@ def _references_to(name, parsed):
                 yield reference
 
 
-def _link(base, target):
-    """A copy of a folder made of hard links."""
+def _link(base, target, last):
+    """A copy of a folder made of hard links, without `last`: the file in it that the caller adds when the rest is ready."""
     for folder, _, files in os.walk(base):
         there = target / Path(folder).relative_to(base)
         there.mkdir(parents=True, exist_ok=True)
         for name in files:
-            if name in (".unity-pipeline-runtime-port", builds.PIN):
-                continue
-            try:
-                os.link(os.path.join(folder, name), there / name)
-            except OSError:
-                shutil.copy2(os.path.join(folder, name), there / name)
+            source = Path(folder, name)
+            if name not in (".unity-pipeline-runtime-port", builds.PIN) and source != last:
+                _link_file(source, there / name)
+
+
+def _link_file(source, target):
+    if target.exists():  # left by a swap that was not finished, and could not be cleared away
+        if os.path.samefile(source, target):
+            return
+        target.unlink()  # never write into it: it may be a link to a build's file
+    try:
+        os.link(source, target)
+    except OSError:
+        shutil.copy2(source, target)
 
 
 def folder():
     return builds.root() / "Swaps"
 
 
+def _finished(swap):
+    """Whether a swap has its executable, which is put in last. Older brokers made swaps under a `.making-` name."""
+    return not swap.name.startswith(".making-") and any((swap / f"{data.name[:-5]}.exe").is_file() for data in swap.glob("*_Data"))
+
+
+def _remove(swap):
+    """Delete a swap, executables first: what is left if a file is in use must not pass for a finished swap."""
+    for exe in swap.glob("*.exe"):
+        exe.unlink()
+    shutil.rmtree(swap, ignore_errors=True)
+
+
 def _prune(but):
-    """Old swaps and compile results. A swap of a build that is gone holds its space, so few are kept."""
+    """Old swaps and compile results, and swaps that were never finished. A swap of a build that is gone holds its space,
+    so few are kept. The caller holds swap.lock, so no other broker is making one now."""
     try:
         busy = builds._busy_folders()
         swaps = sorted((path for path in folder().iterdir() if path.is_dir() and path != but), key=lambda path: path.stat().st_mtime, reverse=True)
-        for path in swaps[KEEP_SWAPS - 1:]:
-            if builds._key(path) not in busy:
-                shutil.rmtree(path, ignore_errors=True)
+        finished = [path for path in swaps if _finished(path)]
+        for path in swaps:
+            if path not in finished[:KEEP_SWAPS - 1] and builds._key(path) not in busy:
+                try:
+                    _remove(path)
+                except OSError:
+                    pass  # in use; the next swap tries again
         compiled = sorted((CACHE / "compiled").iterdir(), key=lambda path: path.stat().st_mtime, reverse=True)
         for path in compiled[40:]:
             shutil.rmtree(path, ignore_errors=True)
@@ -374,10 +399,13 @@ def prepare(root=None, exe=None):
             key = _digest(str(exe), *(path.name for path in sorted(made.values())))[:10]
             target = folder() / f"{record.get('id') or exe.parent.name[:22]}-{key}"
             if not (target / exe.name).is_file():
-                building = target.with_name(".making-" + target.name)
-                shutil.rmtree(building, ignore_errors=True)
-                _link(exe.parent, building)
-                managed = building / f"{exe.stem}_Data" / "Managed"
+                # Made in place, with the executable last to mark it finished. Making it under another name and renaming it
+                # failed at random (WinError 5): Windows renames no folder while any program (a virus scanner, an indexer)
+                # has a file or folder in it open. A player of the same build doesn't matter: its handles belong to its own
+                # links. Retrying the rename was the other option, but nothing says how long such a program takes.
+                shutil.rmtree(target, ignore_errors=True)
+                _link(exe.parent, target, exe)
+                managed = target / f"{exe.stem}_Data" / "Managed"
                 for name, compiled in made.items():
                     for suffix in (".dll", ".pdb"):
                         file = managed / (name + suffix)
@@ -385,7 +413,7 @@ def prepare(root=None, exe=None):
                             file.unlink()  # the link, not the build's file
                         if (compiled / (name + suffix)).is_file():
                             shutil.copyfile(compiled / (name + suffix), file)
-                os.replace(building, target)
+                _link_file(exe, target / exe.name)
             os.utime(target)
             _prune(target)
             exe = target / exe.name

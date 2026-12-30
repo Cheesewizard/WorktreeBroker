@@ -15,6 +15,10 @@ Worktree Broker for Unity.
   the folder, and `python install.py config` finds it for a new install
   ([how it works](docs/configuration.md#a-project-in-a-subfolder)). Nothing changes for a project at the top.
 - `verify` steps can use `{project}` and `{main_project}`, the Unity project's folder in the worktree and in the main checkout.
+- `player_start` without `executable` and `preview_start` no longer fail now and then with `[WinError 5] Access is denied`
+  on a `Builds/Swaps/.making-...` folder. The swap is made in its final folder instead of being renamed into it, which
+  Windows refused while another program, such as a virus scanner, had a file in it open. Leftover `.making-` folders are
+  deleted by the next new swap. Restart the brokers of open chats to get this.
 
 ## 1.0.0 (2026-12-27)
 
